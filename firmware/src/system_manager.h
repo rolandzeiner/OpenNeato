@@ -88,6 +88,7 @@ private:
     // alternate: the new name is written into the one SNTP is not using.
     char ntpServerBuf[2][NTP_SERVER_MAX_LEN + 1] = {};
     int ntpServerBufIdx = 0;
+    void dropStaleNtpAddresses();
 
     // Deferred reboot state
     unsigned long pendingRebootAt = 0;

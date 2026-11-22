@@ -41,6 +41,8 @@ void SystemManager::feedTaskWdt() {
 }
 
 void SystemManager::tick() {
+    dropStaleNtpAddresses();
+
     // Detect NTP sync transition
     if (!ntpSynced) {
         time_t t = time(nullptr);
@@ -121,6 +123,16 @@ void SystemManager::applyTimeConfig(const String& tz, const String& ntpServer) {
         sntp_setserver(i, nullptr);
     configTzTime(tz.c_str(), server);
     LOG("SYS", "NTP applied: tz=%s server=%s", tz.c_str(), server);
+}
+
+// A DNS lookup that was running when the servers changed still stores its result
+// in lwIP's current slot, after applyTimeConfig() cleared it. Servers are only ever
+// set by name here, so an address without a name is stale.
+void SystemManager::dropStaleNtpAddresses() {
+    for (uint8_t i = 0; i < SNTP_MAX_SERVERS; i++) {
+        if (!sntp_getservername(i) && !ip_addr_isany(sntp_getserver(i)))
+            sntp_setserver(i, nullptr);
+    }
 }
 
 // -- Deferred reboot ---------------------------------------------------------
