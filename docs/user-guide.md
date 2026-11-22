@@ -553,6 +553,10 @@ termination), download the cleaning history session from **History**. Each sessi
 the robot's recorded path rendered as a coverage map, along with stats like duration, distance,
 area covered, and battery usage.
 
+The **WiFi signal** switch above the map colors the same path by the signal strength the bridge
+measured on the way, which shows weak spots in your WiFi. Sessions recorded before this feature
+existed have no signal data.
+
 ### Recovering Corrupted Cleaning History
 
 If the History page shows a "Cleaning history is corrupted" message, one of the stored sessions

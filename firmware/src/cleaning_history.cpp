@@ -3,6 +3,7 @@
 #include "neato_serial.h"
 #include "system_manager.h"
 #include <SPIFFS.h>
+#include <WiFi.h>
 #include <cmath>
 
 // Heatshrink decompression can drop a byte that merges two JSONL lines into
@@ -978,7 +979,10 @@ void CleaningHistory::writeSnapshot(float x, float y, float theta, float time, i
                   ",\"ts\":" + String(time, 1);
     if (brushRPM >= 0)
         line += ",\"b\":" + String(brushRPM);
-    line += "}";
+    // WiFi link quality at this pose. 0 means the bridge was not connected -
+    // keep it, because dead zones are exactly what the signal layer is for.
+    const int rssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+    line += ",\"r\":" + String(rssi) + "}";
 
     updateAccumulators(x, y, theta);
     bufferLine(line);
