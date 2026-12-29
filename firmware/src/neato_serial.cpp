@@ -675,7 +675,7 @@ bool NeatoSerial::clean(const String& action, std::function<void(bool)> callback
         // Send navigation mode first (fire-and-forget); house clean proceeds regardless.
         if (navModeGetter) {
             String mode = navModeGetter();
-            if (mode.length() > 0 && mode != "Normal") {
+            if (mode.length() > 0) {
                 String navCmd = String(CMD_SET_NAVIGATION_MODE) + " " + mode;
                 enqueue(navCmd, nullptr, PRIORITY_HIGH);
             }
@@ -709,7 +709,7 @@ bool NeatoSerial::clean(const String& action, std::function<void(bool)> callback
     // Send navigation mode first (fire-and-forget); house clean proceeds regardless.
     if (navModeGetter) {
         String mode = navModeGetter();
-        if (mode.length() > 0 && mode != "Normal") {
+        if (mode.length() > 0) {
             String navCmd = String(CMD_SET_NAVIGATION_MODE) + " " + mode;
             enqueue(navCmd, nullptr, PRIORITY_HIGH);
         }
