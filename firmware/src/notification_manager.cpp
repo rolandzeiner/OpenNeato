@@ -14,6 +14,18 @@
 // fetch to finalize stats before sending the "done" notification anyway.
 #define NTFY_DONE_PENDING_TIMEOUT_MS 5000
 
+// Arduino core 2.x: WiFiClientSecure::stop() zeroes its whole context, which leaves
+// socket at 0 instead of -1. The next stop(), and the destructor always runs one, then
+// calls close(0). Descriptor 0 is the first one a file gets, so a notification sent
+// during a clean closed the open history file and the rest of the run was lost.
+class NtfyTlsClient : public WiFiClientSecure {
+public:
+    void stop() override {
+        WiFiClientSecure::stop();
+        sslclient->socket = -1;
+    }
+};
+
 NotificationManager::NotificationManager(NeatoSerial& neato, SettingsManager& settings, DataLogger& logger,
                                          CleaningHistory& history) :
     LoopTask(NOTIF_INTERVAL_IDLE_MS), neato(neato), settings(settings), dataLogger(logger), history(history) {
@@ -175,7 +187,7 @@ void NotificationManager::sendNotification(const String& topic, const String& ta
     String host = cfg.ntfyServer.isEmpty() ? NTFY_DEFAULT_HOST : cfg.ntfyServer;
     bool useHttps = !cfg.ntfyServer.isEmpty(); // Custom servers use HTTPS; ntfy.sh uses plain HTTP
 
-    WiFiClientSecure secureClient;
+    NtfyTlsClient secureClient;
     WiFiClient plainClient;
     Client *client;
 
