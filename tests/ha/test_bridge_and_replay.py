@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import sys
+import types
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -194,6 +195,35 @@ class Replay(unittest.TestCase):
             self.assertIsNone(
                 websocket_mod._floorplan_payload(Hass, "entry", {"alignment_source": source})
             )
+
+
+class Secrets(unittest.TestCase):
+    """What the bridge knows but Home Assistant must not show."""
+
+    def entity(self, key):
+        text_mod = ha_stubs.load("text")
+        coordinator = types.SimpleNamespace(
+            data={"settings": {"ntfyToken": "not-a-real-token", "ntfyTopic": "robot"}}
+        )
+        description = next(d for d in text_mod.TEXT_DESCRIPTIONS if d.key == key)
+        return text_mod.OpenNeatoText(coordinator, "serial", description, None, {})
+
+    def test_the_token_is_not_a_state(self):
+        self.assertIsNone(self.entity("ntfy_token").native_value)
+
+    def test_other_settings_are(self):
+        self.assertEqual(self.entity("ntfy_topic").native_value, "robot")
+
+
+class DamagedPoses(unittest.TestCase):
+    """One flipped byte costs a digit, not the position."""
+
+    def test_old_and_new_line_formats(self):
+        for tail in ("", ',"b":1400', ',"r":-61', ',"b":1400,"r":-61'):
+            with self.subTest(tail=tail):
+                line = '{"x":1:234,"y":2.5,"t":90.0,"ts":12.5' + tail + "}"
+                pose = ha_stubs.load("replay")._try_repair_pose(line)
+                self.assertEqual(pose, {"x": 1.234, "y": 2.5, "t": 90.0, "ts": 12.5})
 
 
 if __name__ == "__main__":

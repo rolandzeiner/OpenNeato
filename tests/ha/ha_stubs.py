@@ -7,6 +7,7 @@ Home Assistant). Only what those modules import at module level is stubbed.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import importlib
 import pathlib
@@ -51,6 +52,28 @@ class _Store:
         _Store.saved[self.key] = data
 
 
+class _CoordinatorEntity:
+    def __init__(self, coordinator):
+        self.coordinator = coordinator
+
+    def __class_getitem__(cls, _item):
+        return cls
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _TextEntityDescription:
+    key: str
+    name: str | None = None
+    icon: str | None = None
+    translation_key: str | None = None
+    entity_category: object = None
+    entity_registry_enabled_default: bool = True
+    native_max: int = 255
+    native_min: int = 0
+    pattern: str | None = None
+    mode: object = None
+
+
 def _passthrough(*_args, **_kwargs):
     return lambda func: func
 
@@ -93,14 +116,26 @@ def install() -> None:
         "homeassistant.helpers.update_coordinator",
         DataUpdateCoordinator=_Coordinator,
         UpdateFailed=type("UpdateFailed", (Exception,), {}),
+        CoordinatorEntity=_CoordinatorEntity,
     )
     _module("homeassistant.helpers.event", async_track_time_interval=lambda *a: (lambda: None))
     _module("homeassistant.helpers.storage", Store=_Store)
     _module("homeassistant.helpers.config_validation", entity_id=str)
     _module("homeassistant.helpers.entity_registry")
+    _module("homeassistant.helpers.device_registry", CONNECTION_NETWORK_MAC="mac", DeviceInfo=dict, format_mac=str)
+    _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
+    _module("homeassistant.config_entries", ConfigEntry=object)
+    _module("homeassistant.const", EntityCategory=enum.Enum("EntityCategory", "CONFIG DIAGNOSTIC"))
+    _module(
+        "homeassistant.components.text",
+        TextEntity=type("TextEntity", (), {}),
+        TextEntityDescription=_TextEntityDescription,
+        TextMode=enum.Enum("TextMode", "TEXT PASSWORD"),
+    )
     helpers = sys.modules["homeassistant.helpers"]
     helpers.config_validation = sys.modules["homeassistant.helpers.config_validation"]
     helpers.entity_registry = sys.modules["homeassistant.helpers.entity_registry"]
+    helpers.device_registry = sys.modules["homeassistant.helpers.device_registry"]
 
     package = types.ModuleType(PACKAGE)
     package.__path__ = [str(SOURCE)]

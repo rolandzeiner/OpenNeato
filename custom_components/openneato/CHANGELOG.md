@@ -4,6 +4,18 @@
 > the repository release tag (`v1.13.0`, `v1.13.1`, …). The 1.17–1.19 entries below belong to the
 > integration's earlier, hand-numbered series and were never GitHub releases.
 
+## Unreleased
+
+### Security
+
+* **The notification token is no longer shown.** The state of `text.…_notification_token` held the
+token in plain text, readable by every user and kept by the recorder. It can still be set; the state
+stays `unknown`. Old values remain in the recorder until they are purged, so replace the token.
+
+### Fixed
+
+* The replay card keeps damaged positions of sessions that carry brush speed and WiFi signal.
+
 ## 1.13.0 (announced as 1.20.0)
 
 ### Added

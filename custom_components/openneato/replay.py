@@ -33,7 +33,8 @@ _LOGGER = logging.getLogger(__name__)
 # PNG/GIF camera platform the replay card replaced.
 _POSE_RE = re.compile(
     r'^\{.x.:\s*(-?[\d.eE:"\w-]+)\s*,.y.:\s*(-?[\d.eE:"\w-]+)'
-    r'\s*,.t.:\s*([\d.eE:"\w-]+)\s*,.ts.:\s*([\d.eE:"\w-]+)\s*\}$'
+    r'\s*,.t.:\s*([\d.eE:"\w-]+)\s*,.ts.:\s*([\d.eE:"\w-]+)\s*'
+    r"(?:,.b.:[^,}]*)?(?:,.r.:[^,}]*)?\}$"
 )
 
 
@@ -66,7 +67,7 @@ def _try_repair_pose(line: str) -> dict[str, float] | None:
 # register as a cleaned stripe.
 BRUSH_RUNNING_RPM = 200
 
-# Firmware samples poses every ~2s; anything past 15x that is a real pause
+# Firmware samples poses every one to two seconds; anything past 15x that is a real pause
 # (docking, charging) rather than jitter between snapshots.
 POSE_INTERVAL_S = 2.0
 GAP_MIN_S = 30.0

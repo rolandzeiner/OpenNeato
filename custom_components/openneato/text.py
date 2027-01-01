@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 
-from homeassistant.components.text import TextEntity, TextEntityDescription
+from homeassistant.components.text import TextEntity, TextEntityDescription, TextMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
@@ -28,6 +28,8 @@ class OpenNeatoTextEntityDescription(TextEntityDescription):
     settings_field: str = ""
     # The bridge's own setting or reading: shown on the bridge's device.
     bridge: bool = False
+    # Can be set but is never shown: a state is readable by every user and kept by the recorder.
+    secret: bool = False
 
 
 TEXT_DESCRIPTIONS: tuple[OpenNeatoTextEntityDescription, ...] = (
@@ -75,6 +77,8 @@ TEXT_DESCRIPTIONS: tuple[OpenNeatoTextEntityDescription, ...] = (
         name="Notification token",
         section="settings",
         settings_field="ntfyToken",
+        secret=True,
+        mode=TextMode.PASSWORD,
         icon="mdi:key",
         entity_category=EntityCategory.CONFIG,
     ),
@@ -107,7 +111,7 @@ class OpenNeatoText(OpenNeatoEntity, TextEntity):
     @property
     def native_value(self) -> str | None:
         """Return the current value."""
-        if self.coordinator.data is None:
+        if self.coordinator.data is None or self.entity_description.secret:
             return None
         section_data = self.coordinator.data.get(
             self.entity_description.section, {}
