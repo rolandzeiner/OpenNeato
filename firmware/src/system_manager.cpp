@@ -29,7 +29,10 @@ void SystemManager::initTaskWdt() {
             .idle_core_mask = 0,
             .trigger_panic = true,
     };
-    esp_task_wdt_init(&wdtCfg);
+    // The Arduino core has usually started it already with its own 5 s timeout; init() then
+    // changes nothing and only reports ESP_ERR_INVALID_STATE.
+    if (esp_task_wdt_init(&wdtCfg) == ESP_ERR_INVALID_STATE)
+        esp_task_wdt_reconfigure(&wdtCfg);
 #else
     esp_task_wdt_init(TASK_WDT_TIMEOUT_S, true); // true = panic (reset) on timeout
 #endif
