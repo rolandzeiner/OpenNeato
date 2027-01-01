@@ -9,6 +9,9 @@
 
 #define NTFY_DEFAULT_HOST "ntfy.sh"
 #define NTFY_CONNECT_TIMEOUT_MS 3000
+// The TLS handshake has its own limit, 120 s by default. Sending blocks loop(), so connect,
+// handshake and reply together have to stay below TASK_WDT_TIMEOUT_S.
+#define NTFY_HANDSHAKE_TIMEOUT_S 5
 
 // Max wall-clock to wait for CleaningHistory::stopCollection's async charger
 // fetch to finalize stats before sending the "done" notification anyway.
@@ -25,6 +28,18 @@ public:
         sslclient->socket = -1;
     }
 };
+
+// Arduino core 2.x takes seconds here and covers connecting as well. Since 3.0 it is
+// milliseconds, and connecting has a limit of its own.
+template<typename ClientT>
+static void limitWaiting(ClientT& client) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    client.setConnectionTimeout(NTFY_CONNECT_TIMEOUT_MS);
+    client.setTimeout(NTFY_CONNECT_TIMEOUT_MS);
+#else
+    client.setTimeout(NTFY_CONNECT_TIMEOUT_MS / 1000);
+#endif
+}
 
 NotificationManager::NotificationManager(NeatoSerial& neato, SettingsManager& settings, DataLogger& logger,
                                          CleaningHistory& history) :
@@ -193,7 +208,8 @@ void NotificationManager::sendNotification(const String& topic, const String& ta
 
     if (useHttps) {
         secureClient.setInsecure(); // Skip cert validation — self-hosted server
-        secureClient.setTimeout(NTFY_CONNECT_TIMEOUT_MS);
+        limitWaiting(secureClient);
+        secureClient.setHandshakeTimeout(NTFY_HANDSHAKE_TIMEOUT_S);
         if (!secureClient.connect(host.c_str(), 443)) {
             LOG("NOTIF", "TLS connect to %s:443 failed", host.c_str());
             dataLogger.logNotification("notif_send_fail", message, false);
@@ -201,7 +217,7 @@ void NotificationManager::sendNotification(const String& topic, const String& ta
         }
         client = &secureClient;
     } else {
-        plainClient.setTimeout(NTFY_CONNECT_TIMEOUT_MS);
+        limitWaiting(plainClient);
         if (!plainClient.connect(host.c_str(), 80)) {
             LOG("NOTIF", "Connect to %s:80 failed", host.c_str());
             dataLogger.logNotification("notif_send_fail", message, false);
