@@ -45,6 +45,22 @@ static bool isValidMetaLine(const String& line, const char *expectedTypePrefix) 
     return depth == 0 && !inString;
 }
 
+// Opens an interrupted session for appending. A power cut can leave its last line half
+// written; end that line first, or the next one is glued onto it and both are lost.
+static File openInterruptedSession(const String& path) {
+    bool endsInsideLine = false;
+    File f = SPIFFS.open(path, FILE_READ);
+    if (f) {
+        size_t size = f.size();
+        endsInsideLine = size > 0 && f.seek(size - 1) && f.read() != '\n';
+        f.close();
+    }
+    File out = SPIFFS.open(path, FILE_APPEND);
+    if (out && endsInsideLine)
+        out.print('\n');
+    return out;
+}
+
 CleaningHistory::CleaningHistory(NeatoSerial& neato, DataLogger& logger, SystemManager& sysMgr) :
     LoopTask(HISTORY_INTERVAL_IDLE_MS), neato(neato), dataLogger(logger), systemManager(sysMgr) {
     TaskRegistry::add(this);
@@ -184,6 +200,8 @@ void CleaningHistory::resetSession() {
     cleanMode = "";
     sessionStartTime = 0;
     batteryStart = -1;
+    firstSnapshotTs = -1.0f;
+    maxSnapshotTs = -1.0f;
     batteryLastValid = -1;
     batterySampleAt = 0;
     recharging = false;
@@ -413,8 +431,9 @@ void CleaningHistory::writeSessionHeader() {
     writeLine(json);
 }
 
-void CleaningHistory::writeSessionSummary(int batteryEnd) {
-    time_t endTime = systemManager.now();
+void CleaningHistory::writeSessionSummary(int batteryEnd, time_t endTime) {
+    if (endTime <= 0)
+        endTime = systemManager.now();
     long duration =
             (sessionStartTime > 0 && endTime > sessionStartTime) ? static_cast<long>(endTime - sessionStartTime) : 0;
     float areaCovered = static_cast<float>(visitedCells.size()) * HISTORY_AREA_CELL_M * HISTORY_AREA_CELL_M;
@@ -533,6 +552,14 @@ bool CleaningHistory::replayLine(const String& line) {
     const Field *tf = findField(fields, "t");
     if (xf && yf && tf) {
         updateAccumulators(xf->value.toFloat(), yf->value.toFloat(), tf->value.toFloat());
+        const Field *tsField = findField(fields, "ts");
+        if (tsField) {
+            float ts = tsField->value.toFloat();
+            if (firstSnapshotTs < 0.0f)
+                firstSnapshotTs = ts;
+            if (ts > maxSnapshotTs)
+                maxSnapshotTs = ts;
+        }
         snapshotCount++;
     }
     return false;
@@ -595,7 +622,7 @@ bool CleaningHistory::recoverCollection(const String& uiState) {
     String targetPath = orphans[0];
 
     if (orphans.size() > 1) {
-        File target = SPIFFS.open(targetPath, FILE_APPEND);
+        File target = openInterruptedSession(targetPath);
         if (target) {
             for (size_t i = 1; i < orphans.size(); i++) {
                 File src = SPIFFS.open(orphans[i], FILE_READ);
@@ -651,7 +678,7 @@ bool CleaningHistory::recoverCollection(const String& uiState) {
             sessionStartTime = static_cast<time_t>(name.substring(0, dot).toInt());
     }
 
-    activeFile = SPIFFS.open(activeFilePath, FILE_APPEND);
+    activeFile = openInterruptedSession(activeFilePath);
     if (!activeFile) {
         activeFilePath = "";
         resetSession();
@@ -739,11 +766,20 @@ void CleaningHistory::finalizeOrphanSessions() {
 
         // Open for append and write summary
         activeFilePath = orphanPath;
-        activeFile = SPIFFS.open(orphanPath, FILE_APPEND);
+        activeFile = openInterruptedSession(orphanPath);
         if (!activeFile)
             continue;
 
-        writeSessionSummary(-1); // Battery end unknown for interrupted sessions
+        // Finalization runs at boot, so now() may be hours or days after the robot
+        // powered off. Snapshots store the robot's uptime in "ts", so the span
+        // from the first snapshot to the highest uptime seen is how long the clean
+        // actually ran. The highest value wins so a truncated last line cannot
+        // shorten the estimate.
+        time_t endTime = sessionStartTime;
+        if (sessionStartTime > 0 && firstSnapshotTs >= 0.0f && maxSnapshotTs >= firstSnapshotTs)
+            endTime = sessionStartTime + static_cast<time_t>(maxSnapshotTs - firstSnapshotTs);
+
+        writeSessionSummary(-1, endTime); // Battery end unknown for interrupted sessions
         activeFile.close();
 
         LOG("HIST", "Finalized orphan: %s (%u snapshots)", orphanPath.c_str(), snapshotCount);
