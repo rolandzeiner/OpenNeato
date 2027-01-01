@@ -1,4 +1,4 @@
-import type { JSX } from "preact";
+import type { TargetedEvent, TargetedKeyboardEvent } from "preact";
 import { useCallback } from "preact/hooks";
 import { useI18n } from "../i18n";
 
@@ -8,7 +8,7 @@ interface TimeInputProps {
     class?: string;
     placeholder?: string;
     maxLength?: number;
-    onKeyDown?: (e: JSX.TargetedKeyboardEvent<HTMLInputElement>) => void;
+    onKeyDown?: (e: TargetedKeyboardEvent<HTMLInputElement>) => void;
     disabled?: boolean;
     ariaLabel?: string;
 }
@@ -25,7 +25,7 @@ export function TimeInput({
 }: TimeInputProps) {
     const { t } = useI18n();
     const handleInput = useCallback(
-        (e: JSX.TargetedEvent<HTMLInputElement>) => {
+        (e: TargetedEvent<HTMLInputElement>) => {
             let val = e.currentTarget.value;
             if (/^\d{4}$/.test(val)) {
                 val = `${val.slice(0, 2)}:${val.slice(2)}`;

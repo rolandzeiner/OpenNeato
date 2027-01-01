@@ -152,7 +152,7 @@ export function Joystick({ size, onMove, onRelease, axis = "both" }: JoystickPro
             aria-valuenow={0}
             tabIndex={0}
             class="joystick-base"
-            style={{ width: size, height: size }}
+            style={{ width: `${size}px`, height: `${size}px` }}
             onTouchStart={onTouchStart}
             onTouchMove={onTouchMove}
             onTouchEnd={onTouchEnd}
@@ -162,8 +162,8 @@ export function Joystick({ size, onMove, onRelease, axis = "both" }: JoystickPro
             <div
                 class="joystick-knob"
                 style={{
-                    width: knobRadius * 2,
-                    height: knobRadius * 2,
+                    width: `${knobRadius * 2}px`,
+                    height: `${knobRadius * 2}px`,
                     transform: `translate(calc(-50% + ${knobPos.x}px), calc(-50% + ${knobPos.y}px))`,
                 }}
             />

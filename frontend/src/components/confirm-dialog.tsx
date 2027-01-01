@@ -75,7 +75,8 @@ export function ConfirmDialog({
                         )}
                         <input
                             id="confirm-input-value"
-                            type={inputType}
+                            // Preact types <input> per literal type and rejects the "text" | "password" union
+                            type={inputType as "text"}
                             class="confirm-text-input"
                             value={value}
                             onInput={(e) => setValue((e.target as HTMLInputElement).value)}

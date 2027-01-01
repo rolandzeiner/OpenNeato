@@ -1,4 +1,4 @@
-import type { JSX } from "preact";
+import type { TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api";
 import backSvg from "../assets/icons/back.svg?raw";
@@ -237,7 +237,7 @@ export function ScheduleView() {
             .finally(() => setSaving(false));
     }, [days, drafts, enabled, errorStack, t]);
 
-    const onKeyDown = useCallback((e: JSX.TargetedKeyboardEvent<HTMLInputElement>) => {
+    const onKeyDown = useCallback((e: TargetedKeyboardEvent<HTMLInputElement>) => {
         if (e.key === "Enter") {
             e.currentTarget.blur();
         }
