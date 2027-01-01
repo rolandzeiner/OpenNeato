@@ -1,5 +1,7 @@
 #include "manual_clean_manager.h"
-#include "web_server.h"
+#include <memory>
+#include "json_fields.h"
+#include "neato_serial.h"
 
 ManualCleanManager::ManualCleanManager(NeatoSerial& serial) : LoopTask(0), serial(serial) {
     TaskRegistry::add(this);
@@ -46,7 +48,7 @@ bool ManualCleanManager::enable(bool doEnable, std::function<void(bool)> callbac
                 serial.setManualCleanActive(true);
                 safetyTicker.reset(); // Force immediate first poll
                 stallTicker.reset();
-                watchdogStopped = false;
+                stopPending = false;
 
                 // Reset safety state
                 bumperFrontLeft = false;
@@ -72,6 +74,15 @@ bool ManualCleanManager::enable(bool doEnable, std::function<void(bool)> callbac
         });
     } else {
         if (!active || disabling) {
+            if (callback)
+                callback(false);
+            return false;
+        }
+
+        // A full or paused serial queue takes no commands. Stay in manual mode then, so that
+        // tick() repeats the stop.
+        stopWheels();
+        if (stopPending || serial.queueDepth() >= NEATO_QUEUE_MAX_SIZE) {
             if (callback)
                 callback(false);
             return false;
@@ -112,7 +123,7 @@ bool ManualCleanManager::move(int leftMM, int rightMM, int speedMMs, std::functi
     // Zero move = explicit stop, always allowed (priority so it jumps the queue)
     if (leftMM == 0 && rightMM == 0) {
         wheelsMoving = false;
-        serial.setMotorWheels(0, 0, 0, callback);
+        stopPending = !serial.setMotorWheels(0, 0, 0, callback);
         return true;
     }
 
@@ -120,12 +131,14 @@ bool ManualCleanManager::move(int leftMM, int rightMM, int speedMMs, std::functi
         LOG("MANUAL", "Move blocked: L=%d R=%d (fL=%d fR=%d sL=%d sR=%d lift=%d)", leftMM, rightMM, bumperFrontLeft,
             bumperFrontRight, bumperSideLeft, bumperSideRight, wheelLifted);
         // Stop wheels to make sure robot isn't coasting from a previous command
-        wheelsMoving = false;
-        serial.setMotorWheels(0, 0, 0, nullptr);
+        stopWheels();
         if (callback)
             callback(false);
         return true; // Request was accepted and handled (blocked), not a queue error
     }
+
+    lastMoveMs = millis();
+    stopPending = false;
 
     // Track movement for stall detection
     lastCmdLeftMM = leftMM;
@@ -147,52 +160,40 @@ bool ManualCleanManager::setMotors(bool brush, bool vacuum, bool sideBrush, std:
     if (!active)
         return false;
 
-    // Track how many motor commands need to complete.
-    // Use a raw pointer in a shared array to avoid std::make_shared.
-    int *remaining = new int(0);
-    bool *anyFailed = new bool(false);
-
-    auto done = [remaining, anyFailed, callback]() {
-        (*remaining)--;
-        if (*remaining <= 0) {
-            bool failed = *anyFailed;
-            delete remaining;
-            delete anyFailed;
-            if (callback)
-                callback(!failed);
-        }
+    // Counts the motor commands still to complete. It starts at 1 for this function
+    // itself: a full serial queue rejects a command by calling back at once, which
+    // must not finish the request while further commands are still being added.
+    struct Progress {
+        std::atomic<int> remaining{1};
+        std::atomic<bool> anyFailed{false};
     };
-    auto fail = [anyFailed, done](bool ok) {
+    auto progress = std::make_shared<Progress>();
+
+    auto done = [progress, callback](bool ok) {
         if (!ok)
-            *anyFailed = true;
-        done();
+            progress->anyFailed = true;
+        if (--progress->remaining == 0 && callback)
+            callback(!progress->anyFailed);
     };
 
     // Only send commands for motors that changed state
     if (brush != brushOn) {
-        (*remaining)++;
-        serial.setMotorBrush(brush ? brushRpm : 0, fail);
-        brushOn = brush;
+        progress->remaining++;
+        if (serial.setMotorBrush(brush ? brushRpm : 0, done))
+            brushOn = brush;
     }
     if (vacuum != vacuumOn) {
-        (*remaining)++;
-        serial.setMotorVacuum(vacuum, vacuumSpeedPct, fail);
-        vacuumOn = vacuum;
+        progress->remaining++;
+        if (serial.setMotorVacuum(vacuum, vacuumSpeedPct, done))
+            vacuumOn = vacuum;
     }
     if (sideBrush != sideBrushOn) {
-        (*remaining)++;
-        serial.setMotorSideBrush(sideBrush, sideBrushMw, fail);
-        sideBrushOn = sideBrush;
+        progress->remaining++;
+        if (serial.setMotorSideBrush(sideBrush, sideBrushMw, done))
+            sideBrushOn = sideBrush;
     }
 
-    // No changes needed — callback immediately and clean up
-    if (*remaining == 0) {
-        delete remaining;
-        delete anyFailed;
-        if (callback)
-            callback(true);
-    }
-
+    done(true); // Release this function's own count
     return true;
 }
 
@@ -223,15 +224,19 @@ void ManualCleanManager::tick() {
         pollStall();
     }
 
-    // Client watchdog — stop wheels if frontend goes silent (any API request resets the timer)
-    unsigned long lastActivity = WebServer::lastApiActivity;
-    unsigned long now = millis();
-    if (!watchdogStopped && lastActivity > 0 && now - lastActivity >= MANUAL_CLIENT_TIMEOUT_MS) {
-        LOG("MANUAL", "Client watchdog: no API activity for %lu ms, stopping wheels",
+    // Client watchdog — the web UI repeats the move command while the joystick is held, so
+    // silence means the person driving is gone. The web server task sets lastMoveMs first
+    // and wheelsMoving second, so reading them the other way round never pairs a new move
+    // with an old time; millis() comes last so the difference cannot turn negative.
+    bool moving = wheelsMoving;
+    unsigned long lastMove = lastMoveMs;
+    bool silent = moving && millis() - lastMove >= MANUAL_CLIENT_TIMEOUT_MS;
+    if (silent) {
+        LOG("MANUAL", "Client watchdog: no move command for %lu ms, stopping wheels",
             (unsigned long) MANUAL_CLIENT_TIMEOUT_MS);
-        stopWheels();
-        watchdogStopped = true;
     }
+    if (silent || (stopPending && stopTicker.elapsed(100)))
+        stopWheels();
 }
 
 // -- Safety polling ----------------------------------------------------------
@@ -259,8 +264,10 @@ void ManualCleanManager::pollBumpers() {
                 if (wheelLifted && !prevLift) {
                     LOG("MANUAL", "SAFETY: Wheel lifted — stopping all motors and wheels");
                     stopWheels();
-                    stopAllMotors();
                 }
+                // On every poll while lifted: the serial queue may have rejected the first try
+                if (wheelLifted)
+                    stopAllMotors();
                 if (bumperFrontLeft && !prevFrontL) {
                     LOG("MANUAL", "SAFETY: Left front bumper contact");
                     stopWheels();
@@ -386,20 +393,15 @@ String ManualCleanManager::getStatusJson() const {
 
 void ManualCleanManager::stopWheels() {
     wheelsMoving = false;
-    serial.setMotorWheels(0, 0, 0, nullptr);
+    stopPending = !serial.setMotorWheels(0, 0, 0, nullptr);
 }
 
 void ManualCleanManager::stopAllMotors() {
-    if (brushOn) {
-        serial.setMotorBrush(0, nullptr);
+    // A motor counts as off only once the serial queue has accepted the command
+    if (brushOn && serial.setMotorBrush(0, nullptr))
         brushOn = false;
-    }
-    if (vacuumOn) {
-        serial.setMotorVacuum(false, 0, nullptr);
+    if (vacuumOn && serial.setMotorVacuum(false, 0, nullptr))
         vacuumOn = false;
-    }
-    if (sideBrushOn) {
-        serial.setMotorSideBrush(false, 0, nullptr);
+    if (sideBrushOn && serial.setMotorSideBrush(false, 0, nullptr))
         sideBrushOn = false;
-    }
 }

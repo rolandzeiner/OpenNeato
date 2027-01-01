@@ -46,6 +46,27 @@ size_t getArduinoLoopTaskStackSize() {
     return 16384;
 }
 
+// The core confirms every new image before setup() unless this hook returns true. Confirmed
+// later by confirmFirmware(), an image that crashes in its first minute or cannot reach the
+// network is rolled back to the previous one at the next restart.
+extern "C" bool verifyRollbackLater() {
+    return true;
+}
+
+// Keeps the running image. Needs the WiFi connection: an image that broke it but still opens
+// the fallback AP must not count as good. Without saved credentials the AP is all there is.
+static void confirmFirmware() {
+    static bool confirmed = false;
+    static Ticker ticker;
+    if (confirmed || millis() < 60000 || !ticker.elapsed(1000))
+        return;
+    if (!wifiManager.isConnected() && !(wifiManager.isApActive() && !wifiManager.hasSavedCredentials()))
+        return;
+    confirmed = true;
+    esp_ota_mark_app_valid_cancel_rollback();
+    LOG("BOOT", "Firmware marked valid");
+}
+
 void setup() {
     Serial.begin(115200);
     delay(1000); // Wait for serial to be ready
@@ -144,14 +165,6 @@ void setup() {
         LOG("BOOT", "Starting HTTP server...");
         server.begin();
         webServerStarted = true;
-
-        // Mark firmware as valid , cancels auto-rollback on next reboot.
-        // Only cancel rollback once we have STA connectivity, otherwise an OTA
-        // image that broke STA but kept AP working would still be marked valid.
-        if (wifiManager.isConnected()) {
-            esp_ota_mark_app_valid_cancel_rollback();
-            LOG("BOOT", "Firmware marked valid");
-        }
     } else {
         LOG("BOOT", "WiFi not ready — web server will start when connected");
     }
@@ -229,12 +242,11 @@ void loop() {
         webServer.begin();
         server.begin();
         webServerStarted = true;
-
-        if (wifiManager.isConnected()) {
-            esp_ota_mark_app_valid_cancel_rollback();
-            LOG("MAIN", "Firmware marked valid (deferred)");
-        }
     }
+
+    // WiFi may also connect long after the server started on the fallback AP
+    if (webServerStarted)
+        confirmFirmware();
 
     // Check for button press (runtime reset)
     static unsigned long buttonPressStart = 0;

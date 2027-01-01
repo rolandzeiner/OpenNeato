@@ -14,7 +14,6 @@
 #include "vacuula_installer.h"
 #include <SPIFFS.h>
 
-unsigned long WebServer::lastApiActivity = 0;
 
 WebServer::WebServer(AsyncWebServer& server, NeatoSerial& neato, DataLogger& logger, SystemManager& sys,
                      FirmwareManager& fw, SettingsManager& settings, ManualCleanManager& manual,
@@ -25,8 +24,7 @@ WebServer::WebServer(AsyncWebServer& server, NeatoSerial& neato, DataLogger& log
 
 void WebServer::loggedRoute(const char *path, WebRequestMethodComposite httpMethod, SyncHandler handler) {
     server.on(path, httpMethod, [this, handler](AsyncWebServerRequest *request) {
-        lastApiActivity = millis();
-        unsigned long startMs = lastApiActivity;
+        unsigned long startMs = millis();
         int status = handler(request);
         logger.logRequest(request->method(), request->url().c_str(), status, millis() - startMs);
     });
@@ -35,10 +33,24 @@ void WebServer::loggedRoute(const char *path, WebRequestMethodComposite httpMeth
 void WebServer::loggedBodyRoute(const char *path, WebRequestMethodComposite httpMethod, BodyHandler handler) {
     server.on(
             path, httpMethod, [](AsyncWebServerRequest *request) { /* handled in body callback */ }, nullptr,
-            [this, handler](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t, size_t) {
-                lastApiActivity = millis();
-                unsigned long startMs = lastApiActivity;
-                int status = handler(request, data, len);
+            [this, handler](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+                // A body can arrive in several TCP segments; the handler gets it in one piece.
+                // The request frees _tempObject.
+                if (index == 0 && total <= API_MAX_BODY_BYTES)
+                    request->_tempObject = malloc(total);
+                auto *body = static_cast<uint8_t *>(request->_tempObject);
+                bool fits = body && index + len <= total;
+                if (fits)
+                    memcpy(body + index, data, len);
+                if (index + len < total)
+                    return;
+
+                unsigned long startMs = millis();
+                int status = 413;
+                if (fits)
+                    status = handler(request, body, total);
+                else
+                    sendError(request, status, "body too large");
                 logger.logRequest(request->method(), request->url().c_str(), status, millis() - startMs);
             });
 }
@@ -168,8 +180,7 @@ void WebServer::registerApiRoutes() {
     // Always available (no debug gate — useful for diagnostics without enabling verbose logging).
     // Excluded from public API docs (diagnostics-only passthrough).
     server.on("/api/serial", HTTP_POST, [this](AsyncWebServerRequest *request) {
-        lastApiActivity = millis();
-        unsigned long startMs = lastApiActivity;
+        unsigned long startMs = millis();
 
         if (!request->hasParam("cmd")) {
             logger.logRequest(HTTP_POST, "/api/serial", 400, millis() - startMs);
@@ -184,14 +195,19 @@ void WebServer::registerApiRoutes() {
         }
 
         auto weak = request->pause();
-        bool ok = neato.sendRaw(cmd, [this, weak, startMs](bool /*success*/, const String& response) {
+        bool ok = neato.sendRaw(cmd, [this, weak, startMs](bool ok, const String& response) {
             if (auto req = weak.lock()) {
                 unsigned long elapsed = millis() - startMs;
+                if (!ok && response.isEmpty()) {
+                    logger.logRequest(HTTP_POST, "/api/serial", 504, elapsed);
+                    sendError(req.get(), 504, "timeout");
+                    return;
+                }
                 logger.logRequest(HTTP_POST, "/api/serial", 200, elapsed);
                 sendLocked(req.get(), 200, "text/plain", response);
             }
         });
-        if (!ok) {
+        if (!ok && !request->isSent()) { // A full queue has already answered through the callback
             logger.logRequest(HTTP_POST, "/api/serial", 503, millis() - startMs);
             sendError(request, 503, "unavailable");
         }
@@ -391,15 +407,15 @@ void WebServer::registerFirmwareRoutes() {
             // Response handler (called after upload completes)
             [this](AsyncWebServerRequest *request) {
                 unsigned long startMs = millis();
-                bool ok = fwMgr.getError().isEmpty();
-
-                if (ok) {
-                    ok = fwMgr.endUpdate();
-                }
+                bool owner = firmwareUpload == request;
+                if (owner)
+                    firmwareUpload = nullptr;
+                bool ok = owner && fwMgr.getError().isEmpty() && fwMgr.endUpdate();
 
                 if (!ok) {
                     logger.logRequest(HTTP_POST, "/api/firmware/update", 400, millis() - startMs);
-                    sendError(request, 400, fwMgr.getError());
+                    sendError(request, 400,
+                              owner ? fwMgr.getError() : String("Refused: manual driving or another upload is active"));
                 } else {
                     logger.logRequest(HTTP_POST, "/api/firmware/update", 200, millis() - startMs);
                     AsyncWebServerResponse *response = request->beginResponse(200, "text/plain", "OK");
@@ -412,13 +428,25 @@ void WebServer::registerFirmwareRoutes() {
                    bool final) {
                 // First chunk: initialize update session
                 if (!index) {
+                    // The update stops everything else in loop(), the safety checks of manual
+                    // driving included
+                    if (neato.isManualCleanActive())
+                        return;
+                    // The newest upload wins: an older one may hang on a dead connection
+                    firmwareUpload = request;
+                    request->onDisconnect([this, request]() {
+                        if (firmwareUpload != request)
+                            return;
+                        firmwareUpload = nullptr;
+                        fwMgr.abortUpdate();
+                    });
                     String md5 = request->hasParam("hash") ? request->getParam("hash")->value() : "";
                     if (!fwMgr.beginUpdate(md5)) {
                         return;
                     }
                 }
 
-                if (len) {
+                if (len && firmwareUpload == request) {
                     fwMgr.writeChunk(data, len);
 
                     // Report progress at most once per second
@@ -491,8 +519,7 @@ void WebServer::registerMapRoutes() {
 
     // GET /api/history[/filename] — list sessions, collection status, or download a specific file
     server.on("/api/history", HTTP_GET, [this, sendMapFileList, sendMapFile](AsyncWebServerRequest *request) {
-        lastApiActivity = millis();
-        unsigned long startMs = lastApiActivity;
+        unsigned long startMs = millis();
         String suffix = request->url().substring(String("/api/history/").length());
 
         if (suffix.isEmpty()) {
@@ -531,15 +558,14 @@ void WebServer::registerMapRoutes() {
             // Response handler (called after upload completes)
             [this](AsyncWebServerRequest *request) {
                 unsigned long startMs = millis();
-                bool ok = historyMgr.getImportError().isEmpty();
-
-                if (ok) {
-                    ok = historyMgr.endImport();
-                }
+                bool owner = historyUpload == request;
+                if (owner)
+                    historyUpload = nullptr;
+                bool ok = owner && historyMgr.getImportError().isEmpty() && historyMgr.endImport();
 
                 if (!ok) {
                     logger.logRequest(HTTP_POST, "/api/history/import", 400, millis() - startMs);
-                    sendError(request, 400, historyMgr.getImportError());
+                    sendError(request, 400, owner ? historyMgr.getImportError() : String("Import refused"));
                 } else {
                     logger.logRequest(HTTP_POST, "/api/history/import", 200, millis() - startMs);
                     sendOk(request);
@@ -549,21 +575,27 @@ void WebServer::registerMapRoutes() {
             [this](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len,
                    bool final) {
                 // First chunk: initialize import session
-                if (!index) {
+                if (!index && !historyUpload) {
+                    historyUpload = request;
+                    request->onDisconnect([this, request]() {
+                        if (historyUpload != request)
+                            return;
+                        historyUpload = nullptr;
+                        historyMgr.abortImport();
+                    });
                     if (!historyMgr.beginImport(filename)) {
                         return;
                     }
                 }
 
-                if (len && historyMgr.isImporting()) {
+                if (len && historyUpload == request && historyMgr.isImporting()) {
                     historyMgr.writeImportChunk(data, len);
                 }
             });
 
     // GET/POST /api/maps[/filename] — saved map snapshots copied from history
     server.on("/api/maps", HTTP_GET, [this, sendMapFileList, sendMapFile](AsyncWebServerRequest *request) {
-        lastApiActivity = millis();
-        unsigned long startMs = lastApiActivity;
+        unsigned long startMs = millis();
         String suffix = request->url().substring(String("/api/maps/").length());
 
         if (suffix.isEmpty()) {
@@ -650,8 +682,7 @@ void WebServer::registerVacuulaRoutes() {
     server.on(
             "/api/vacuula/upload", HTTP_POST,
             [this](AsyncWebServerRequest *request) {
-                lastApiActivity = millis();
-                unsigned long startMs = lastApiActivity;
+                unsigned long startMs = millis();
                 if (!vacuulaMgr.receiveComplete(request)) {
                     String err = vacuulaMgr.getReceiveError();
                     logger.logRequest(HTTP_POST, "/api/vacuula/upload", 400, millis() - startMs);

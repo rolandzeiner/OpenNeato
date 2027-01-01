@@ -6,6 +6,7 @@
 #include <SPIFFS.h>
 #include <WiFiUdp.h>
 #include <functional>
+#include <mutex>
 #include <memory>
 #include <vector>
 #include <heatshrink_encoder.h>
@@ -88,7 +89,7 @@ public:
     void begin();
 
     // -- Public logging methods (called by other modules) --------------------
-    // These are safe to call from any context (request handlers, callbacks,
+    // These are safe to call from any task (request handlers, callbacks,
     // event handlers). They only append to an in-memory buffer; actual
     // filesystem I/O is deferred to loop().
 
@@ -140,14 +141,19 @@ private:
 
     // -- Write buffer (non-blocking log writes) ------------------------------
     // Log lines accumulate in memory; loop() flushes them to filesystem.
+    // The web server, WiFi event and loop tasks all log: bufferMutex guards writeBuffer,
+    // bufferedBytes, syslogUdp and bulkDeletePaths.
+    mutable std::mutex bufferMutex;
     std::vector<String> writeBuffer;
+    size_t bufferedBytes = 0; // Size of writeBuffer, newlines included
     unsigned long lastFlushMs = 0;
     size_t currentFileSize = 0; // Tracked in memory to avoid filesystem stat on every write
 
     void bufferLine(const String& jsonLine);
     void flushBuffer();
-    size_t bufferBytes() const; // Estimate total size of unflushed buffer lines
+    size_t bufferBytes() const; // Size of the unflushed lines
     String snapshotBuffer() const; // Concatenate buffer lines into a single string
+    static String joinLines(const std::vector<String>& lines, size_t bytes);
 
     // -- Deferred rotation ---------------------------------------------------
     // After flush detects file too large, it renames current.jsonl to a temp

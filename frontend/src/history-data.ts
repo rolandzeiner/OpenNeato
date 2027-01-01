@@ -25,7 +25,7 @@ interface RawPose {
 }
 
 // Pose line structure: {"x":NUM,"y":NUM,"t":NUM,"ts":NUM}
-// Newer firmware appends optional brush speed and RSSI: {"x":..,"y":..,"t":..,"ts":..,"b":1200,"r":-64}
+// Optional at the end: brush speed in rpm and WiFi signal in dBm, {"x":..,"y":..,"t":..,"ts":..,"b":1200,"r":-64}
 // Heatshrink decompression can corrupt single bytes in numeric tokens
 // (e.g. '.' -> ':' or '.' -> '"'). Try to recover by matching the structural
 // skeleton permissively and replacing non-numeric garbage with '.'.
@@ -161,7 +161,7 @@ function buildSession(lines: string[]): MapData {
     // the marker. We scan the whole pose timeline for big gaps (> a few
     // typical snapshot intervals) and pair each recharge marker with its
     // nearest gap for accurate start/end times.
-    const POSE_INTERVAL_S = 2; // firmware samples every ~2s
+    const POSE_INTERVAL_S = 2; // upper end: the firmware samples every one to two seconds
     const GAP_MIN_S = 30; // anything longer than 15x the interval is a pause
     const gaps: { start: number; end: number }[] = [];
     for (let i = 1; i < poses.length; i++) {

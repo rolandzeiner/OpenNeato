@@ -26,6 +26,8 @@ public:
     bool beginUpdate(const String& md5Hash = "");
     bool writeChunk(uint8_t *data, size_t len);
     bool endUpdate();
+    // Give up an upload whose client went away. No effect once the image is complete.
+    void abortUpdate();
 
     // State queries
     bool isInProgress() const { return updateInProgress; }
@@ -38,6 +40,7 @@ private:
     DataLogger& dataLogger;
 
     bool validateChip(uint8_t *data, size_t len);
+    void failUpdate(const char *stage);
 
     bool updateInProgress = false;
     bool chipValidated = false;

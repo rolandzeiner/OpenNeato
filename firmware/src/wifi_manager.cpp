@@ -1,4 +1,5 @@
 #include "wifi_manager.h"
+#include <esp_ota_ops.h>
 #include "data_logger.h"
 #include <ESPmDNS.h>
 #include <esp_task_wdt.h>
@@ -674,6 +675,7 @@ bool WiFiManager::connect(const String& ssid, const String& password, std::funct
         // to flush first.
         cb(true);
         delay(500);
+        esp_ota_mark_app_valid_cancel_rollback(); // Reachable and connected: keep this firmware
         ESP.restart();
         return true;
     }

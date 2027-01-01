@@ -742,6 +742,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "413":
+          description: body larger than 8 KB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/notifications/test:
     post:
       tags:
@@ -806,7 +812,7 @@ paths:
               schema:
                 type: string
         "400":
-          description: update failed (bad hash, write error, or MD5 mismatch)
+          description: update failed (bad hash, write error, or MD5 mismatch) or refused (manual driving or another upload is active)
           content:
             application/json:
               schema:

@@ -13,7 +13,7 @@
 struct SystemHealth : public JsonSerializable {
     size_t heap = 0;
     size_t heapTotal = 0;
-    unsigned long uptime = 0;
+    uint64_t uptime = 0;
     int rssi = 0;
     size_t fsUsed = 0;
     size_t fsTotal = 0;

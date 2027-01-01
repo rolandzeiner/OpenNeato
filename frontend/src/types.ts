@@ -35,7 +35,7 @@ export interface MapPathPoint {
     y: number;
     t: number;
     ts: number;
-    // WiFi RSSI in dBm measured by the robot at this pose. 0 means the robot
+    // WiFi RSSI in dBm measured by the bridge at this pose. 0 means the bridge
     // was not connected. Undefined for sessions recorded before the firmware
     // started sampling signal strength.
     r?: number;

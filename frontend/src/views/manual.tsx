@@ -17,7 +17,7 @@ import type { ChargerData, LidarScan, ManualStatus, SettingsData } from "../type
 // Convert joystick X/Y to differential wheel distances (mm).
 // We send a large fixed distance so the robot keeps moving continuously until
 // the next command changes direction or a stop cancels it. The firmware watchdog
-// stops wheels if no command arrives within MANUAL_MOVE_TIMEOUT_MS (2s).
+// stops wheels if no move command arrives within MANUAL_CLIENT_TIMEOUT_MS (5s).
 const MOVE_DIST_MM = 10000; // Protocol max — robot moves until next command
 const DEFAULT_MAX_SPEED_MM_S = 120;
 const DEFAULT_TURN_SCALE = 0.8;
@@ -252,6 +252,14 @@ export function ManualView({ isManual, status, brush, vacuum, sideBrush, onToggl
         }
         sendMove({ left: 0, right: 0, speed: 0 }, true);
     }, [sendMove]);
+
+    // Leaving the page with a stick still held: its release handler is gone with the page
+    useEffect(
+        () => () => {
+            if (lastMove.current && !isStopCommand(lastMove.current)) releaseDrive();
+        },
+        [releaseDrive],
+    );
 
     const onSpeedRelease = useCallback(() => {
         if (targetAxes.current.turn === 0) {

@@ -28,10 +28,6 @@ public:
               CleaningHistory& history, WiFiManager& wifi, Scheduler& scheduler, VacuulaInstaller& vacuula);
     void begin();
 
-    // Last time any API request was received (millis()). Any module can check
-    // this to detect frontend connectivity without dedicated heartbeat calls.
-    static unsigned long lastApiActivity;
-
 private:
     AsyncWebServer& server;
     NeatoSerial& neato;
@@ -45,6 +41,11 @@ private:
     WiFiManager& wifiMgr;
     Scheduler& scheduler;
     VacuulaInstaller& vacuulaMgr;
+
+    // The request an upload belongs to. Chunks and the disconnect of any other request are
+    // ignored, so two uploads cannot mix. Only touched by the web server task.
+    AsyncWebServerRequest *firmwareUpload = nullptr;
+    AsyncWebServerRequest *historyUpload = nullptr;
 
     void registerCrossSiteGuard();
     void registerApiRoutes();
@@ -277,8 +278,7 @@ void WebServer::registerGetRoute(const char *path, Mgr& mgr, Method method,
     static constexpr size_t NArgs = Traits::NArgs;
     auto names = detail::toArray<NArgs>(paramNames);
     server.on(path, HTTP_GET, [this, path, &mgr, method, names](AsyncWebServerRequest *request) {
-        lastApiActivity = millis();
-        unsigned long startMs = lastApiActivity;
+        unsigned long startMs = millis();
         auto weak = request->pause();
         Cb cb = [this, weak, path, startMs](bool ok, const T& data) {
             if (auto req = weak.lock()) {
@@ -357,8 +357,7 @@ void WebServer::registerPostRoute(const char *path, Mgr& mgr, Method method,
     static constexpr size_t NArgs = Traits::NArgs;
     auto names = detail::toArray<NArgs>(paramNames);
     server.on(path, HTTP_POST, [this, path, &mgr, method, names](AsyncWebServerRequest *request) {
-        lastApiActivity = millis();
-        unsigned long startMs = lastApiActivity;
+        unsigned long startMs = millis();
         auto weak = request->pause();
         typename Traits::Cb cb = [this, weak, path, startMs](bool ok) {
             if (auto req = weak.lock()) {
@@ -372,8 +371,10 @@ void WebServer::registerPostRoute(const char *path, Mgr& mgr, Method method,
                 sendOk(req.get());
             }
         };
-        if (!detail::DispatchPost<Mgr, Method, UserArgsTuple, NArgs>::invoke(mgr, method, request, names, cb,
-                                                                             detail::MakeIndexSequence<NArgs>{})) {
+        bool accepted = detail::DispatchPost<Mgr, Method, UserArgsTuple, NArgs>::invoke(
+                mgr, method, request, names, cb, detail::MakeIndexSequence<NArgs>{});
+        // Some managers report a refusal through the callback as well, which has answered by then
+        if (!accepted && !request->isSent()) {
             logger.logRequest(HTTP_POST, path, 503, 0);
             sendError(request, 503, "unavailable");
         }

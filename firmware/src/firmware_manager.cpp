@@ -68,6 +68,10 @@ bool FirmwareManager::validateChip(uint8_t *data, size_t len) {
 }
 
 bool FirmwareManager::beginUpdate(const String& md5Hash) {
+    if (rebootPending) { // A new upload would overwrite the image that is about to start
+        updateError = "Restart pending";
+        return false;
+    }
     currentProgress = 0;
     chipValidated = false;
     updateError = "";
@@ -79,19 +83,13 @@ bool FirmwareManager::beginUpdate(const String& md5Hash) {
         Update.abort();
         LOG("FW", "Aborted stale update from previous attempt");
     }
+    updateInProgress = false;
 
     if (md5Hash.isEmpty()) {
         updateError = "MD5 hash required";
         LOG("FW", "%s", updateError.c_str());
         return false;
     }
-    if (!Update.setMD5(md5Hash.c_str())) {
-        updateError = "MD5 parameter invalid";
-        LOG("FW", "%s", updateError.c_str());
-        return false;
-    }
-    LOG("FW", "MD5 hash set: %s", md5Hash.c_str());
-
     LOG("FW", "Update started");
     updateInProgress = true;
     dataLogger.logOta("start", {});
@@ -105,6 +103,16 @@ bool FirmwareManager::beginUpdate(const String& md5Hash) {
         return false;
     }
 
+    // Only after begin(), which clears the expected hash
+    if (!Update.setMD5(md5Hash.c_str())) {
+        Update.abort();
+        updateInProgress = false;
+        updateError = "MD5 parameter invalid";
+        LOG("FW", "%s", updateError.c_str());
+        return false;
+    }
+    LOG("FW", "MD5 hash set: %s", md5Hash.c_str());
+
     return true;
 }
 
@@ -113,8 +121,9 @@ bool FirmwareManager::writeChunk(uint8_t *data, size_t len) {
         return false;
     }
 
-    // Validate chip ID from image header on first chunk
-    if (!chipValidated && len >= 16) {
+    // Validate chip ID from image header on first chunk. A first chunk too short to hold it
+    // is left to the bootloader's image check in endUpdate().
+    if (!chipValidated && currentProgress == 0 && len >= 16) {
         if (!validateChip(data, len)) {
             Update.abort();
             updateInProgress = false;
@@ -124,10 +133,7 @@ bool FirmwareManager::writeChunk(uint8_t *data, size_t len) {
     }
 
     if (len && Update.write(data, len) != len) {
-        StreamString err;
-        Update.printError(err);
-        updateError = err.c_str();
-        LOG("FW", "Write error: %s", updateError.c_str());
+        failUpdate("Write");
         return false;
     }
 
@@ -135,12 +141,32 @@ bool FirmwareManager::writeChunk(uint8_t *data, size_t len) {
     return true;
 }
 
+// While updateInProgress is set, loop() runs nothing but the upload: no schedule, no history,
+// no safety checks. Every way out of an update has to clear it.
+void FirmwareManager::failUpdate(const char *stage) {
+    StreamString err;
+    Update.printError(err);
+    updateError = err.c_str();
+    updateError.trim();
+    if (updateError.isEmpty())
+        updateError = "Update failed";
+    LOG("FW", "%s error: %s", stage, updateError.c_str());
+    Update.abort();
+    updateInProgress = false;
+}
+
+void FirmwareManager::abortUpdate() {
+    if (!updateInProgress || rebootPending)
+        return;
+    Update.abort();
+    updateInProgress = false;
+    updateError = "Upload interrupted";
+    LOG("FW", "%s", updateError.c_str());
+}
+
 bool FirmwareManager::endUpdate() {
     if (!Update.end(true)) {
-        StreamString err;
-        Update.printError(err);
-        updateError = err.c_str();
-        LOG("FW", "Finalize error: %s", updateError.c_str());
+        failUpdate("Finalize");
         return false;
     }
 

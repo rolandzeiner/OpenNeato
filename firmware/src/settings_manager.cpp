@@ -191,6 +191,12 @@ static bool isValidNtpServer(const String& s) {
     return s.length() == 0 || !labelEmpty;
 }
 
+// The flash chip hangs on these pins: taking one over for the UART stops the bridge at every
+// boot until it is flashed over USB again.
+static bool isUsableUartPin(int pin) {
+    return pin >= 0 && pin <= MAX_GPIO_PIN && (pin < FLASH_GPIO_FIRST || pin > FLASH_GPIO_LAST);
+}
+
 ApplyResult SettingsManager::apply(const String& json) {
     Settings incoming = current; // start from current values
     if (!incoming.fromJson(json))
@@ -218,6 +224,9 @@ ApplyResult SettingsManager::apply(const String& json) {
         LOG("SETTINGS", "Rejected: TX and RX cannot be the same pin (GPIO%d)", incoming.uartTxPin);
         return APPLY_INVALID;
     }
+    if (incoming.autoRestartHour < 0 || incoming.autoRestartHour > 23 || incoming.autoRestartMinute < 0 ||
+        incoming.autoRestartMinute > 59)
+        return APPLY_INVALID;
     for (const SchedDay& day: incoming.sched) {
         for (const SchedSlot& slot: day.slots) {
             if (slot.hour < 0 || slot.hour > 23 || slot.minute < 0 || slot.minute > 59)
@@ -280,13 +289,13 @@ ApplyResult SettingsManager::apply(const String& json) {
     }
 
     // UART pin changes require reboot — hardware UART can't be reconfigured at runtime
-    if (incoming.uartTxPin != current.uartTxPin && incoming.uartTxPin >= 0 && incoming.uartTxPin <= MAX_GPIO_PIN) {
+    if (incoming.uartTxPin != current.uartTxPin && isUsableUartPin(incoming.uartTxPin)) {
         current.uartTxPin = incoming.uartTxPin;
         changed = true;
         needReboot = true;
         LOG("SETTINGS", "UART TX pin -> GPIO%d (reboot required)", current.uartTxPin);
     }
-    if (incoming.uartRxPin != current.uartRxPin && incoming.uartRxPin >= 0 && incoming.uartRxPin <= MAX_GPIO_PIN) {
+    if (incoming.uartRxPin != current.uartRxPin && isUsableUartPin(incoming.uartRxPin)) {
         current.uartRxPin = incoming.uartRxPin;
         changed = true;
         needReboot = true;
@@ -416,10 +425,6 @@ ApplyResult SettingsManager::apply(const String& json) {
     }
     if (incoming.autoRestartHour != current.autoRestartHour ||
         incoming.autoRestartMinute != current.autoRestartMinute) {
-        if (incoming.autoRestartHour < 0 || incoming.autoRestartHour > 23 || incoming.autoRestartMinute < 0 ||
-            incoming.autoRestartMinute > 59) {
-            return APPLY_INVALID;
-        }
         current.autoRestartHour = incoming.autoRestartHour;
         current.autoRestartMinute = incoming.autoRestartMinute;
         changed = true;

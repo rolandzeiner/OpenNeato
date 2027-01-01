@@ -32,6 +32,8 @@
 #define NEATO_DEFAULT_TX_PIN 17
 #define NEATO_DEFAULT_RX_PIN 16
 #define MAX_GPIO_PIN 39
+#define FLASH_GPIO_FIRST 6
+#define FLASH_GPIO_LAST 11
 #elif CONFIG_IDF_TARGET_ESP32C3
 #define RESET_BUTTON_PIN 9
 #if defined(OPENNEATO_BOARD_XIAO_ESP32C3)
@@ -42,16 +44,22 @@
 #define NEATO_DEFAULT_RX_PIN 4
 #endif
 #define MAX_GPIO_PIN 21
+#define FLASH_GPIO_FIRST 12
+#define FLASH_GPIO_LAST 17
 #elif CONFIG_IDF_TARGET_ESP32C6
 #define RESET_BUTTON_PIN 9
 #define NEATO_DEFAULT_TX_PIN 16
 #define NEATO_DEFAULT_RX_PIN 17
 #define MAX_GPIO_PIN 30
+#define FLASH_GPIO_FIRST 24
+#define FLASH_GPIO_LAST 30
 #elif CONFIG_IDF_TARGET_ESP32S3
 #define RESET_BUTTON_PIN 0
 #define NEATO_DEFAULT_TX_PIN 17
 #define NEATO_DEFAULT_RX_PIN 18
 #define MAX_GPIO_PIN 48
+#define FLASH_GPIO_FIRST 26
+#define FLASH_GPIO_LAST 32
 #else
 #error "Unsupported chip — add pin definitions for this target"
 #endif
@@ -135,11 +143,12 @@
 #define CACHE_TTL_LDS 1500 // LIDAR scan — 1.5s (scan takes ~800ms on serial)
 
 // Manual clean safety
+#define API_MAX_BODY_BYTES 8192 // Largest JSON body a request may send (all settings are about 2 KB)
 #define MANUAL_SAFETY_POLL_MS 500 // Poll bumpers every 500ms during manual clean
 #define MANUAL_STALL_POLL_MS 500 // Poll wheel load every 500ms while wheels are moving
 #define MANUAL_STALL_LOAD_PCT 80 // Wheel load % threshold — above this is considered stalled
 #define MANUAL_STALL_COUNT 6 // Consecutive overloaded polls before stopping (6 × 500ms = 3s grace)
-#define MANUAL_CLIENT_TIMEOUT_MS 5000 // Stop wheels if no API activity (any request) within this window
+#define MANUAL_CLIENT_TIMEOUT_MS 5000 // Stop wheels if no move command arrives within this window
 #define MANUAL_DRIVE_SPEED_MM_S 120 // Default max manual wheel speed
 #define MANUAL_TURN_SCALE_PCT 80 // Default manual turn authority (%)
 #define MANUAL_BRUSH_RPM 1200 // Default brush RPM in manual mode
@@ -170,6 +179,7 @@ enum CommandStatus {
 #define LOG_CURRENT_FILE "/log/current.jsonl"
 #define LOG_FLUSH_INTERVAL_MS 30000 // Flush write buffer to filesystem every 30 seconds (reduces flash wear)
 #define LOG_FLUSH_MAX_LINES 128 // Also flush when buffer reaches this many lines
+#define LOG_FLUSH_MAX_BYTES 8192 // ... or this size: at debug level one line can hold a whole LIDAR scan
 #define LOG_ENFORCE_LIMITS_MS 30000 // Check log dir size/count limits every 30s (not every 50ms tick)
 
 // NVS (Non-Volatile Storage) — single shared namespace for all settings
@@ -253,6 +263,7 @@ enum CommandStatus {
 #define RESTART_BOOT_TIMEOUT_MS 120000 // Max wait time for robot to boot after restart (2 min)
 
 // Notification manager — adaptive polling intervals
+#define NOTIF_SEND_INTERVAL_MS 250 // Look for a waiting message this often
 #define NOTIF_INTERVAL_ACTIVE_MS 3000 // Check state every 3s when robot is active (cleaning/docking)
 #define NOTIF_INTERVAL_IDLE_MS 30000 // Check state every 30s when robot is idle
 
@@ -260,6 +271,8 @@ enum CommandStatus {
 #define HISTORY_INTERVAL_IDLE_MS 5000 // Poll state every 5s when idle (detect cleaning start)
 #define HISTORY_INTERVAL_ACTIVE_MS 1000 // Poll state/pose every 1s during active cleaning (~0.3m resolution at 300mm/s)
 #define HISTORY_FLUSH_INTERVAL_MS 30000 // Flush buffered pose snapshots to disk every 30 seconds
+#define HISTORY_MAKE_ROOM_MS 10000 // Check the free space this often while recording
+#define HISTORY_SPARE_BYTES 24576 // Free space to keep beyond the compressed copy of the running session
 #define HISTORY_BATTERY_SAMPLE_MS 60000 // Sample battery level while cleaning (fallback for bogus dock reads)
 #define HISTORY_COMPRESS_INTERVAL_MS 50 // Fast tick during post-session compression (512B/tick)
 #define HISTORY_DIR "/history" // SPIFFS directory for session files
@@ -269,7 +282,7 @@ enum CommandStatus {
 #define HISTORY_MAX_FILES 20 // Maximum number of archived session files to keep
 #define HISTORY_AREA_CELL_M 0.5f // Coarse grid cell size in meters for visited-area estimation
 #define HISTORY_MIN_SNAPSHOTS 3 // Discard sessions with fewer snapshots (too short to render a useful map)
-#define HISTORY_IMPORT_MAX_BYTES 262144 // 256 KB max import file size (2h clean at 2s intervals ~ 195KB)
+#define HISTORY_IMPORT_MAX_BYTES 1048576 // Max import size before compression (one hour of cleaning is about 220 KB)
 
 // Task Watchdog Timer (TWDT) — hardware watchdog that resets the ESP32 if
 // loop() stops running (deadlock, infinite loop, blocking I/O). The main task

@@ -139,9 +139,14 @@ void DataLogger::begin() {
 
 void DataLogger::tick() {
     // Flush write buffer to filesystem when interval elapsed or buffer full
-    if (!writeBuffer.empty()) {
+    size_t lines;
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex);
+        lines = writeBuffer.size();
+    }
+    if (lines > 0) {
         bool intervalElapsed = millis() - lastFlushMs >= LOG_FLUSH_INTERVAL_MS;
-        bool bufferFull = writeBuffer.size() >= LOG_FLUSH_MAX_LINES;
+        bool bufferFull = lines >= LOG_FLUSH_MAX_LINES || bufferBytes() >= LOG_FLUSH_MAX_BYTES;
         if (intervalElapsed || bufferFull) {
             flushBuffer();
         }
@@ -178,15 +183,19 @@ void DataLogger::tick() {
     }
 
     // Deferred bulk delete: delete one file per loop iteration
-    if (bulkDeletePending && !bulkDeletePaths.empty()) {
-        String path = bulkDeletePaths.back();
-        bulkDeletePaths.pop_back();
-        SPIFFS.remove(path);
-        LOG("DLOG", "Bulk delete: %s", path.c_str());
-
-        if (bulkDeletePaths.empty()) {
-            bulkDeletePending = false;
+    if (bulkDeletePending) {
+        String path;
+        {
+            std::lock_guard<std::mutex> lock(bufferMutex);
+            if (!bulkDeletePaths.empty()) {
+                path = bulkDeletePaths.back();
+                bulkDeletePaths.pop_back();
+            }
+            bulkDeletePending = !bulkDeletePaths.empty();
         }
+        if (!path.isEmpty())
+            SPIFFS.remove(path);
+        LOG("DLOG", "Bulk delete: %s", path.c_str());
     }
 }
 
@@ -197,54 +206,63 @@ void DataLogger::bufferLine(const String& jsonLine) {
     // and get flushed once begin() mounts SPIFFS. This allows early-boot
     // events (WiFi connect, NTP) to be captured before dataLogger.begin().
     // Cap the buffer to prevent unbounded heap growth if filesystem init is delayed.
-    if (writeBuffer.size() >= LOG_FLUSH_MAX_LINES * 4)
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    if (writeBuffer.size() >= LOG_FLUSH_MAX_LINES * 4 || bufferedBytes >= LOG_FLUSH_MAX_BYTES * 4)
         return;
     writeBuffer.push_back(jsonLine);
+    bufferedBytes += jsonLine.length() + 1;
 }
 
 size_t DataLogger::bufferBytes() const {
-    size_t total = 0;
-    for (const auto& line: writeBuffer) {
-        total += line.length() + 1; // +1 for newline from println()
-    }
-    return total;
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    return bufferedBytes;
 }
 
-String DataLogger::snapshotBuffer() const {
+String DataLogger::joinLines(const std::vector<String>& lines, size_t bytes) {
     String result;
-    result.reserve(bufferBytes());
-    for (const auto& line: writeBuffer) {
+    result.reserve(bytes);
+    for (const auto& line: lines) {
         result += line;
         result += '\n';
     }
     return result;
 }
 
+String DataLogger::snapshotBuffer() const {
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    return joinLines(writeBuffer, bufferedBytes);
+}
+
 void DataLogger::flushBuffer() {
-    if (writeBuffer.empty() || !fsReady)
+    if (!fsReady)
+        return;
+
+    // Take the lines out first: other tasks must not wait for the filesystem
+    std::vector<String> lines;
+    size_t bytes;
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex);
+        lines.swap(writeBuffer);
+        bytes = bufferedBytes;
+        bufferedBytes = 0;
+    }
+    lastFlushMs = millis();
+    if (lines.empty())
         return;
 
     File f = SPIFFS.open(LOG_CURRENT_FILE, FILE_APPEND);
     if (!f) {
         LOG("DLOG", "Failed to open log file for writing");
-        writeBuffer.clear();
         return;
     }
 
     // Build a single string and write once to minimize filesystem overhead.
     // Previously each println() triggered a separate metadata update,
     // causing stalls that blocked the UART state machine.
-    String batch;
-    batch.reserve(bufferBytes());
-    for (const auto& line: writeBuffer) {
-        batch += line;
-        batch += '\n';
-    }
+    String batch = joinLines(lines, bytes);
     size_t written = f.write(reinterpret_cast<const uint8_t *>(batch.c_str()), batch.length());
     currentFileSize += written;
     f.close();
-    writeBuffer.clear();
-    lastFlushMs = millis();
 
     // Check if rotation is needed (deferred — actual compression happens in loop())
     if (currentFileSize >= LOG_MAX_FILE_SIZE && !rotationPending && !compressing) {
@@ -423,6 +441,7 @@ void DataLogger::sendSyslog(const String& line) {
     // BSD syslog format (RFC 3164): <PRI>HOSTNAME APP: MESSAGE
     // Keep it minimal — the JSON line is the message payload
     String packet = String(SYSLOG_PRI) + "openneato: " + line;
+    std::lock_guard<std::mutex> lock(bufferMutex);
     syslogUdp.beginPacket(cfg.ip.c_str(), SYSLOG_DEFAULT_PORT);
     syslogUdp.write(reinterpret_cast<const uint8_t *>(packet.c_str()), packet.length());
     syslogUdp.endPacket();
@@ -686,6 +705,7 @@ void DataLogger::deleteAllLogs() {
         return;
 
     // Collect all paths — actual deletion is deferred to loop() (one per iteration)
+    std::lock_guard<std::mutex> lock(bufferMutex);
     bulkDeletePaths.clear();
 
     // Current log

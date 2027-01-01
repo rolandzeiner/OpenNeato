@@ -60,6 +60,7 @@ public:
     // True when the fallback AP is currently broadcasting. Used by main.cpp
     // to decide whether the web server should come up even without STA.
     bool isApActive() const { return apActive; }
+    bool hasSavedCredentials();
 
     // Set hostname for WiFi/mDNS. Must be called before begin() or takes effect on next reboot.
     void setHostname(const String& name) { hostname = name; }
@@ -120,8 +121,6 @@ private:
     void saveCredentials(const String& ssid, const String& password);
 
     bool loadCredentials(String& ssid, String& password);
-
-    bool hasSavedCredentials();
 
     // Fallback AP lifecycle
     String apSsidName() const; // Returns "<hostname>-ap"

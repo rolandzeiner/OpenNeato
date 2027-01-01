@@ -687,6 +687,7 @@ on your network.
 | 200    | Command sent, robot response in body (plain text) |
 | 400    | Missing or empty `cmd` parameter                  |
 | 503    | Robot communication busy or unavailable           |
+| 504    | No answer from the robot                          |
 
 Commands with spaces must be URL-encoded (`%20`), or use `--data-urlencode` with `curl`:
 

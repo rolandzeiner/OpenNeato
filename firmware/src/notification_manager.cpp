@@ -6,12 +6,16 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
+#include <esp_task_wdt.h>
 
 #define NTFY_DEFAULT_HOST "ntfy.sh"
 #define NTFY_CONNECT_TIMEOUT_MS 3000
-// The TLS handshake has its own limit, 120 s by default. Sending blocks loop(), so connect,
-// handshake and reply together have to stay below TASK_WDT_TIMEOUT_S.
+// The TLS handshake has its own limit, 120 s by default. Sending blocks loop(): connect and
+// handshake together, and then request and reply, have to stay below TASK_WDT_TIMEOUT_S.
 #define NTFY_HANDSHAKE_TIMEOUT_S 5
+#define NTFY_REPLY_TIMEOUT_MS 5000
+#define NTFY_STATUS_LINE_MAX 64
+#define NTFY_OUTBOX_MAX 4
 
 // Max wall-clock to wait for CleaningHistory::stopCollection's async charger
 // fetch to finalize stats before sending the "done" notification anyway.
@@ -41,9 +45,40 @@ static void limitWaiting(ClientT& client) {
 #endif
 }
 
+// The core waits up to 15 s for a name server that does not answer, as long as the watchdog
+// does. The wait ends by itself, so it is taken off the watchdog.
+static bool resolveHost(const String& host) {
+    IPAddress ip;
+    esp_task_wdt_delete(nullptr);
+    bool ok = WiFi.hostByName(host.c_str(), ip) == 1;
+    esp_task_wdt_add(nullptr);
+    esp_task_wdt_reset();
+    return ok;
+}
+
+// First line of the reply, with a limit on its length and on the whole wait:
+// readStringUntil() only limits the wait for each single character.
+static String readStatusLine(Client& client) {
+    String line;
+    unsigned long start = millis();
+    while (millis() - start < NTFY_REPLY_TIMEOUT_MS && line.length() < NTFY_STATUS_LINE_MAX) {
+        int c = client.read();
+        if (c == '\n')
+            break;
+        if (c >= 0) {
+            line += static_cast<char>(c);
+        } else {
+            if (!client.connected())
+                break;
+            delay(10);
+        }
+    }
+    return line;
+}
+
 NotificationManager::NotificationManager(NeatoSerial& neato, SettingsManager& settings, DataLogger& logger,
                                          CleaningHistory& history) :
-    LoopTask(NOTIF_INTERVAL_IDLE_MS), neato(neato), settings(settings), dataLogger(logger), history(history) {
+    LoopTask(NOTIF_SEND_INTERVAL_MS), neato(neato), settings(settings), dataLogger(logger), history(history) {
     TaskRegistry::add(this);
 }
 
@@ -57,7 +92,9 @@ void NotificationManager::tick() {
     if (donePending)
         flushPendingDone();
 
-    if (fetchPending)
+    sendNext();
+
+    if (fetchPending || !stateTicker.elapsed(stateIntervalMs))
         return;
 
     // Skip if notifications disabled, no topic configured, or WiFi not connected
@@ -108,11 +145,11 @@ void NotificationManager::checkTransitions() {
                     bool prevInCleaningContext =
                             prevUiState.indexOf("CLEANING") >= 0 || prevUiState.indexOf("DOCKING") >= 0;
                     if (isCleaningRunning && !prevInCleaningContext && cfg.ntfyOnStart) {
-                        sendNotification(topic, "arrow_forward", hostname, "Cleaning started");
+                        queueNotification(topic, "arrow_forward", hostname, "Cleaning started");
                     }
 
                     if (isDocking && !wasDocking && isRecharging && cfg.ntfyOnDocking) {
-                        sendNotification(topic, "electric_plug", hostname, "Returning to base to recharge");
+                        queueNotification(topic, "electric_plug", hostname, "Returning to base to recharge");
                     }
 
                     bool dockingDone = wasDocking && wasCleaningBeforeDock && !isRecharging;
@@ -139,7 +176,7 @@ void NotificationManager::checkTransitions() {
 
                 // Update adaptive interval based on current state
                 bool active = isActiveState(ui);
-                setInterval(active ? NOTIF_INTERVAL_ACTIVE_MS : NOTIF_INTERVAL_IDLE_MS);
+                stateIntervalMs = active ? NOTIF_INTERVAL_ACTIVE_MS : NOTIF_INTERVAL_IDLE_MS;
                 prevUiState = ui;
                 prevRobotState = rs;
             }
@@ -151,7 +188,7 @@ void NotificationManager::checkTransitions() {
                     bool allowed = isAlert ? cfg.ntfyOnAlert : cfg.ntfyOnError;
                     if (allowed) {
                         String tag = isAlert ? "information_source" : "warning";
-                        sendNotification(topic, tag, hostname, err.displayMessage);
+                        queueNotification(topic, tag, hostname, err.displayMessage);
                     }
                 }
                 prevHasError = err.hasError;
@@ -191,23 +228,54 @@ void NotificationManager::sendDoneNotification(const String& topic, const String
             msg += " | " + String(stats.batteryStart) + "% -> " + String(stats.batteryEnd) + "%";
         }
     }
-    sendNotification(topic, "white_check_mark", hostname, msg);
+    queueNotification(topic, "white_check_mark", hostname, msg);
 }
 
-void NotificationManager::sendNotification(const String& topic, const String& tags, const String& title,
-                                           const String& message) {
-    LOG("NOTIF", "Sending: [%s] %s: %s", tags.c_str(), title.c_str(), message.c_str());
+void NotificationManager::queueNotification(const String& topic, const String& tags, const String& title,
+                                            const String& message) {
+    std::lock_guard<std::mutex> lock(outboxMutex);
+    if (outbox.size() >= NTFY_OUTBOX_MAX)
+        outbox.pop_front(); // The latest news matters most
+    outbox.push_back({topic, tags, title, message});
+}
 
-    const Settings& cfg = settings.get();
-    String host = cfg.ntfyServer.isEmpty() ? NTFY_DEFAULT_HOST : cfg.ntfyServer;
-    bool useHttps = !cfg.ntfyServer.isEmpty(); // Custom servers use HTTPS; ntfy.sh uses plain HTTP
+void NotificationManager::sendNext() {
+    if (neato.isManualCleanActive() || WiFi.status() != WL_CONNECTED)
+        return;
+    Message msg;
+    {
+        std::lock_guard<std::mutex> lock(outboxMutex);
+        if (outbox.empty())
+            return;
+        msg = outbox.front();
+        outbox.pop_front();
+    }
+    sendNotification(msg);
+}
+
+void NotificationManager::sendNotification(const Message& msg) {
+    const String& message = msg.text;
+    LOG("NOTIF", "Sending: [%s] %s: %s", msg.tags.c_str(), msg.title.c_str(), message.c_str());
+
+    // Copies: the web server task may replace the settings while this is sending
+    const String server = settings.get().ntfyServer;
+    const String token = settings.get().ntfyToken;
+    const String host = server.isEmpty() ? String(NTFY_DEFAULT_HOST) : server;
+    // ntfy.sh takes plain HTTP, which saves the handshake; an access token must not go that way
+    bool useHttps = !server.isEmpty() || !token.isEmpty();
+
+    if (!resolveHost(host)) {
+        LOG("NOTIF", "No address for %s", host.c_str());
+        dataLogger.logNotification("notif_send_fail", message, false);
+        return;
+    }
 
     NtfyTlsClient secureClient;
     WiFiClient plainClient;
     Client *client;
 
     if (useHttps) {
-        secureClient.setInsecure(); // Skip cert validation — self-hosted server
+        secureClient.setInsecure(); // Skip cert validation — self-hosted servers often sign their own
         limitWaiting(secureClient);
         secureClient.setHandshakeTimeout(NTFY_HANDSHAKE_TIMEOUT_S);
         if (!secureClient.connect(host.c_str(), 443)) {
@@ -226,23 +294,24 @@ void NotificationManager::sendNotification(const String& topic, const String& ta
         client = &plainClient;
     }
 
-    // Build HTTP POST request
-    client->print("POST /" + topic + " HTTP/1.1\r\n");
-    client->print("Host: " + host + "\r\n");
-    client->print("Content-Type: text/plain\r\n");
-    client->print("Title: " + title + "\r\n");
-    client->print("Tags: " + tags + "\r\n");
-    client->print("Content-Length: " + String(message.length()) + "\r\n");
-    if (!cfg.ntfyToken.isEmpty()) {
-        client->print("Authorization: Bearer " + cfg.ntfyToken + "\r\n");
-    }
-    client->print("Connection: close\r\n");
-    client->print("\r\n");
-    client->print(message);
+    esp_task_wdt_reset();
+
+    // Build the HTTP POST request and send it in one piece: every write can wait for seconds
+    String request = "POST /" + msg.topic + " HTTP/1.1\r\n";
+    request += "Host: " + host + "\r\n";
+    request += "Content-Type: text/plain\r\n";
+    request += "Title: " + msg.title + "\r\n";
+    request += "Tags: " + msg.tags + "\r\n";
+    request += "Content-Length: " + String(message.length()) + "\r\n";
+    if (!token.isEmpty())
+        request += "Authorization: Bearer " + token + "\r\n";
+    request += "Connection: close\r\n\r\n";
+    request += message;
+    client->print(request);
 
     // Read just the HTTP status line (e.g. "HTTP/1.1 200 OK\r\n")
     bool ok = false;
-    String statusLine = client->readStringUntil('\n');
+    String statusLine = readStatusLine(*client);
     if (statusLine.length() > 0) {
         int spaceIdx = statusLine.indexOf(' ');
         if (spaceIdx > 0) {
@@ -253,11 +322,12 @@ void NotificationManager::sendNotification(const String& topic, const String& ta
     }
 
     client->stop();
+    esp_task_wdt_reset();
 
     dataLogger.logNotification("notif_sent", message, ok);
 }
 
 void NotificationManager::sendTestNotification(const String& topic) {
     const String& hostname = settings.get().hostname;
-    sendNotification(topic, "bell", hostname, "Test notification");
+    queueNotification(topic, "bell", hostname, "Test notification");
 }

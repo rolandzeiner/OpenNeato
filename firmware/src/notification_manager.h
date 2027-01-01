@@ -2,6 +2,8 @@
 #define NOTIFICATION_MANAGER_H
 
 #include <Arduino.h>
+#include <list>
+#include <mutex>
 #include "config.h"
 #include "loop_task.h"
 
@@ -16,7 +18,7 @@ public:
 
     void begin();
 
-    // Send a test notification to the given topic (called from web server)
+    // Queue a test notification to the given topic (called from the web server task)
     void sendTestNotification(const String& topic);
 
 private:
@@ -51,7 +53,22 @@ private:
     void checkTransitions();
     void flushPendingDone();
     void sendDoneNotification(const String& topic, const String& hostname, bool withStats);
-    void sendNotification(const String& topic, const String& tags, const String& title, const String& message);
+    void queueNotification(const String& topic, const String& tags, const String& title, const String& message);
+    void sendNext();
+
+    // Sending blocks loop() for seconds when the server is slow, so messages wait here and
+    // leave one per tick, and none while somebody drives the robot by hand.
+    struct Message {
+        String topic;
+        String tags;
+        String title;
+        String text;
+    };
+    std::list<Message> outbox; // A list never move-assigns its Strings, see CleaningHistory::tick()
+    std::mutex outboxMutex; // The web server task adds test messages
+    Ticker stateTicker;
+    unsigned long stateIntervalMs = NOTIF_INTERVAL_IDLE_MS;
+    void sendNotification(const Message& msg);
     static bool isActiveState(const String& uiState);
 };
 

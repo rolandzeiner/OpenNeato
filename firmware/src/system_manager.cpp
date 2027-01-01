@@ -201,7 +201,7 @@ SystemHealth SystemManager::getSystemHealth(const String& tz) const {
     SystemHealth h;
     h.heap = ESP.getFreeHeap();
     h.heapTotal = ESP.getHeapSize();
-    h.uptime = millis();
+    h.uptime = static_cast<uint64_t>(esp_timer_get_time()) / 1000; // millis() starts over after 49.7 days
     h.rssi = WiFi.RSSI();
     h.fsUsed = SPIFFS.usedBytes();
     h.fsTotal = SPIFFS.totalBytes();

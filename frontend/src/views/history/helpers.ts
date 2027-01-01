@@ -172,7 +172,7 @@ export function signalStats(map: MapData): SignalStats | null {
 
 // RSSI at (or just before) a session-relative timestamp, for the live badge in
 // the player. Walks back over poses that predate signal sampling.
-const RSSI_LOOKBACK = 120; // poses; ~4 min at the 2 s sampling interval
+const RSSI_LOOKBACK = 120; // poses, two to four minutes of driving
 
 export function rssiAt(path: MapPathPoint[], ts: number): number | undefined {
     let lo = 0;

@@ -4,7 +4,9 @@
 #include "system_manager.h"
 #include <SPIFFS.h>
 #include <WiFi.h>
+#include <algorithm>
 #include <cmath>
+#include <esp_task_wdt.h>
 
 // Heatshrink decompression can drop a byte that merges two JSONL lines into
 // one, so substring matching isn't enough — validate the braces balance and
@@ -62,9 +64,46 @@ static File openInterruptedSession(const String& path) {
     return out;
 }
 
+// Sessions are named after their start time. Compared as numbers, because a run that began before
+// the clock was set is called something like 36.jsonl, which as text sorts after every real date.
+static unsigned long sessionNumber(const String& path) {
+    return strtoul(path.c_str() + path.lastIndexOf('/') + 1, nullptr, 10);
+}
+
+static bool isFinished(const String& lastLine) {
+    return isValidMetaLine(lastLine, "\"type\":\"summary\"");
+}
+
+// Anything earlier means the clock was not set yet
+static const time_t CLOCK_SET_AFTER = 1600000000;
+
 CleaningHistory::CleaningHistory(NeatoSerial& neato, DataLogger& logger, SystemManager& sysMgr) :
     LoopTask(HISTORY_INTERVAL_IDLE_MS), neato(neato), dataLogger(logger), systemManager(sysMgr) {
     TaskRegistry::add(this);
+}
+
+void CleaningHistory::setShared(String& target, const String& value) {
+    std::lock_guard<std::mutex> lock(sharedMutex);
+    target = value;
+}
+
+CleaningHistory::LiveFiles CleaningHistory::liveFiles() const {
+    std::lock_guard<std::mutex> lock(sharedMutex);
+    LiveFiles live;
+    if (collecting) {
+        live.active = activeFilePath;
+        live.mode = cleanMode;
+    }
+    if (compressing) {
+        live.compressSrc = compressSrcPath;
+        live.compressDst = compressDstPath;
+    }
+    return live;
+}
+
+void CleaningHistory::forgetMeta(const String& name) {
+    std::lock_guard<std::mutex> lock(sharedMutex);
+    metaCache.erase(name);
 }
 
 void CleaningHistory::notifyCleanStart() {
@@ -76,32 +115,8 @@ void CleaningHistory::notifyCleanStart() {
 void CleaningHistory::tick() {
     // Run incremental compression when a session just finished
     if (compressing) {
-        if (compressStep()) {
-            // Compression done - remove raw source and cache metadata
-            compressSrc.close();
-            compressDst.close();
-            SPIFFS.remove(compressSrcPath);
-            LOG("HIST", "Compression done: %s", compressDstPath.c_str());
-
-            // Cache session/summary from memory (avoids decompressing on next list request)
-            String hsName = compressDstPath;
-            int lastSlash = hsName.lastIndexOf('/');
-            if (lastSlash >= 0)
-                hsName = hsName.substring(lastSlash + 1);
-            // Member-wise, and by copy. Assigning a whole CachedMeta move-assigns its
-            // Strings, and String::operator=(String&&) memmoves from the source
-            // buffer without ever checking it for null -- which is exactly what an
-            // unset String holds. Same defect as the serial queue panic of
-            // 2026-08-31, same fix: String::operator=(const String&) does check.
-            CachedMeta& metaEntry = metaCache[hsName];
-            metaEntry.session = pendingSessionJson;
-            metaEntry.summary = pendingSummaryJson;
-            pendingSessionJson = "";
-            pendingSummaryJson = "";
-
-            compressing = false;
-            setInterval(HISTORY_INTERVAL_IDLE_MS);
-        }
+        if (compressStep())
+            finishCompression();
         return;
     }
 
@@ -117,10 +132,15 @@ void CleaningHistory::tick() {
         if (!writeBuffer.empty() && millis() - lastFlushMs >= HISTORY_FLUSH_INTERVAL_MS) {
             flushWriteBuffer();
         }
+        if (makeRoomTicker.elapsed(HISTORY_MAKE_ROOM_MS))
+            makeRoom();
         collectSnapshot();
     } else {
         checkState();
-        enforceLimits();
+        // Not before the robot has answered: an interrupted recording is still uncompressed then and
+        // over budget. checkState() may also just have started a recording or a compression.
+        if (!prevUiState.isEmpty() && !collecting && !compressing)
+            enforceLimits();
     }
 }
 
@@ -198,33 +218,34 @@ void CleaningHistory::resetSession() {
     originX = 0.0f;
     originY = 0.0f;
     visitedCells.clear();
-    cleanMode = "";
+    setShared(cleanMode, "");
     sessionStartTime = 0;
+    sessionStartMs = millis();
     batteryStart = -1;
     firstSnapshotTs = -1.0f;
     maxSnapshotTs = -1.0f;
+    lastSnapshotTs = -1.0f;
+    storageFull = false;
     batteryLastValid = -1;
     batterySampleAt = 0;
     recharging = false;
-    pendingSessionJson = "";
-    pendingSummaryJson = "";
 }
 
 void CleaningHistory::startCollection(const String& uiState) {
-    collecting = true;
     resetSession();
 
-    cleanMode = cleanModeFromState(uiState);
+    setShared(cleanMode, cleanModeFromState(uiState));
     sessionStartTime = systemManager.now();
 
     // Create session file: /history/<epoch>.jsonl
-    activeFilePath = String(HISTORY_DIR) + "/" + String(static_cast<long>(sessionStartTime)) + ".jsonl";
+    setShared(activeFilePath, String(HISTORY_DIR) + "/" + String(static_cast<long>(sessionStartTime)) + ".jsonl");
     activeFile = SPIFFS.open(activeFilePath, FILE_WRITE);
     if (!activeFile) {
         LOG("HIST", "Failed to create session file: %s", activeFilePath.c_str());
-        collecting = false;
         return;
     }
+    activeFileBytes = 0;
+    collecting = true;
 
     // Fetch battery level for session metadata, then write header
     neato.getCharger([this](bool ok, const ChargerData& charger) {
@@ -296,12 +317,9 @@ void CleaningHistory::stopCollection() {
         // Snapshot stats for notification enrichment (survives resetSession).
         // sessionId increments last so NotificationManager can detect that
         // the async charger fetch above has finalized the stats.
-        time_t endTime = systemManager.now();
         lastCleanStats.valid = true;
         lastCleanStats.mode = cleanMode;
-        lastCleanStats.durationSec = (sessionStartTime > 0 && endTime > sessionStartTime)
-                                             ? static_cast<long>(endTime - sessionStartTime)
-                                             : 0;
+        lastCleanStats.durationSec = sessionDuration(systemManager.now());
         lastCleanStats.areaCoveredM2 = areaCovered;
         lastCleanStats.distanceM = totalDistance;
         lastCleanStats.batteryStart = batteryStart;
@@ -319,28 +337,69 @@ void CleaningHistory::stopCollection() {
                                                     {"charging", charging ? "true" : "false", FIELD_BOOL}});
 
         // Start non-blocking compression: raw .jsonl -> .jsonl.hs
-        compressSrcPath = activeFilePath;
-        compressDstPath = activeFilePath + ".hs";
-        compressSrc = SPIFFS.open(compressSrcPath, FILE_READ);
-        compressDst = SPIFFS.open(compressDstPath, FILE_WRITE);
-        if (compressSrc && compressDst) {
-            heatshrink_encoder_reset(&compressEncoder);
-            compressInputDone = false;
-            compressing = true;
-            setInterval(HISTORY_COMPRESS_INTERVAL_MS);
-            LOG("HIST", "Starting compression: %s -> %s", compressSrcPath.c_str(), compressDstPath.c_str());
-        } else {
-            // Compression failed - keep raw file
-            if (compressSrc)
-                compressSrc.close();
-            if (compressDst)
-                compressDst.close();
-            LOG("HIST", "Compression setup failed, keeping raw file");
-        }
+        startCompression(activeFilePath);
     });
 }
 
 // -- Incremental compression (called from tick) ------------------------------
+
+void CleaningHistory::startCompression(const String& srcPath) {
+    setShared(compressSrcPath, srcPath);
+    setShared(compressDstPath, srcPath + ".hs");
+    compressSrc = SPIFFS.open(compressSrcPath, FILE_READ);
+    compressDst = SPIFFS.open(compressDstPath, FILE_WRITE);
+    if (!compressSrc || !compressDst) {
+        if (compressSrc)
+            compressSrc.close();
+        if (compressDst) {
+            compressDst.close();
+            SPIFFS.remove(compressDstPath);
+        }
+        LOG("HIST", "Compression setup failed, keeping raw file");
+        return;
+    }
+    heatshrink_encoder_reset(&compressEncoder);
+    compressInputDone = false;
+    compressFailed = false;
+    compressing = true;
+    setInterval(HISTORY_COMPRESS_INTERVAL_MS);
+    LOG("HIST", "Starting compression: %s -> %s", compressSrcPath.c_str(), compressDstPath.c_str());
+}
+
+void CleaningHistory::finishCompression() {
+    compressSrc.close();
+    compressDst.close();
+
+    // The raw file goes only once the copy has been read back to its last line: when the storage
+    // runs full, SPIFFS may report a write as done and lose it later.
+    String firstLine, lastLine;
+    if (!compressFailed) {
+        readFirstLastLines(compressDstPath, true, firstLine, lastLine);
+        compressFailed = !isFinished(lastLine);
+    }
+    String name = compressDstPath.substring(compressDstPath.lastIndexOf('/') + 1);
+    if (compressFailed) {
+        SPIFFS.remove(compressDstPath);
+        LOG("HIST", "Compression failed, keeping %s", compressSrcPath.c_str());
+        dataLogger.logGenericEvent("history_compress_fail", {{"path", compressSrcPath, FIELD_STRING}});
+    } else {
+        SPIFFS.remove(compressSrcPath);
+        LOG("HIST", "Compression done: %s", compressDstPath.c_str());
+
+        // Cache the lines just read, so the next list request need not decompress the file.
+        // Member-wise, and by copy. Assigning a whole CachedMeta move-assigns its
+        // Strings, and String::operator=(String&&) memmoves from the source
+        // buffer without ever checking it for null -- which is exactly what an
+        // unset String holds. Same defect as the serial queue panic of
+        // 2026-08-31, same fix: String::operator=(const String&) does check.
+        std::lock_guard<std::mutex> lock(sharedMutex);
+        CachedMeta& metaEntry = metaCache[name];
+        metaEntry.session = isValidMetaLine(firstLine, "\"type\":\"session\"") ? firstLine : String("");
+        metaEntry.summary = lastLine;
+    }
+    compressing = false;
+    setInterval(HISTORY_INTERVAL_IDLE_MS);
+}
 
 bool CleaningHistory::compressStep() {
     static const size_t CHUNK_SIZE = 512;
@@ -359,10 +418,7 @@ bool CleaningHistory::compressStep() {
                         heatshrink_encoder_sink(&compressEncoder, inBuf + offset, bytesRead - offset, &sunk);
                 if (sres < 0) {
                     LOG("HIST", "Heatshrink sink error");
-                    compressSrc.close();
-                    compressDst.close();
-                    SPIFFS.remove(compressDstPath);
-                    compressing = false;
+                    compressFailed = true;
                     return true;
                 }
                 offset += sunk;
@@ -373,14 +429,12 @@ bool CleaningHistory::compressStep() {
                     pres = heatshrink_encoder_poll(&compressEncoder, outBuf, CHUNK_SIZE, &outSz);
                     if (pres < 0) {
                         LOG("HIST", "Heatshrink poll error");
-                        compressSrc.close();
-                        compressDst.close();
-                        SPIFFS.remove(compressDstPath);
-                        compressing = false;
+                        compressFailed = true;
                         return true;
                     }
-                    if (outSz > 0) {
-                        compressDst.write(outBuf, outSz);
+                    if (outSz > 0 && compressDst.write(outBuf, outSz) != outSz) {
+                        compressFailed = true;
+                        return true;
                     }
                 } while (pres == HSER_POLL_MORE);
             }
@@ -392,10 +446,7 @@ bool CleaningHistory::compressStep() {
     HSE_finish_res fres = heatshrink_encoder_finish(&compressEncoder);
     if (fres < 0) {
         LOG("HIST", "Heatshrink finish error");
-        compressSrc.close();
-        compressDst.close();
-        SPIFFS.remove(compressDstPath);
-        compressing = false;
+        compressFailed = true;
         return true;
     }
 
@@ -405,14 +456,12 @@ bool CleaningHistory::compressStep() {
         pres = heatshrink_encoder_poll(&compressEncoder, outBuf, CHUNK_SIZE, &outSz);
         if (pres < 0) {
             LOG("HIST", "Heatshrink poll error during finish");
-            compressSrc.close();
-            compressDst.close();
-            SPIFFS.remove(compressDstPath);
-            compressing = false;
+            compressFailed = true;
             return true;
         }
-        if (outSz > 0) {
-            compressDst.write(outBuf, outSz);
+        if (outSz > 0 && compressDst.write(outBuf, outSz) != outSz) {
+            compressFailed = true;
+            return true;
         }
     } while (pres == HSER_POLL_MORE);
 
@@ -427,16 +476,20 @@ void CleaningHistory::writeSessionHeader() {
         fields.push_back({"time", String(static_cast<long>(sessionStartTime)), FIELD_INT});
     if (batteryStart >= 0)
         fields.push_back({"battery", String(batteryStart), FIELD_INT});
-    String json = fieldsToJson(fields);
-    pendingSessionJson = json;
-    writeLine(json);
+    writeLine(fieldsToJson(fields));
+}
+
+long CleaningHistory::sessionDuration(time_t endTime) const {
+    // Started before the clock was set, ended after: the two cannot be subtracted
+    if (sessionStartTime < CLOCK_SET_AFTER && endTime >= CLOCK_SET_AFTER)
+        return static_cast<long>((millis() - sessionStartMs) / 1000);
+    return sessionStartTime > 0 && endTime > sessionStartTime ? static_cast<long>(endTime - sessionStartTime) : 0;
 }
 
 void CleaningHistory::writeSessionSummary(int batteryEnd, time_t endTime) {
     if (endTime <= 0)
         endTime = systemManager.now();
-    long duration =
-            (sessionStartTime > 0 && endTime > sessionStartTime) ? static_cast<long>(endTime - sessionStartTime) : 0;
+    long duration = sessionDuration(endTime);
     float areaCovered = static_cast<float>(visitedCells.size()) * HISTORY_AREA_CELL_M * HISTORY_AREA_CELL_M;
     std::vector<Field> fields = {{"type", "summary", FIELD_STRING}};
     if (endTime > 0)
@@ -454,15 +507,13 @@ void CleaningHistory::writeSessionSummary(int batteryEnd, time_t endTime) {
         fields.push_back({"batteryStart", String(batteryStart), FIELD_INT});
     if (batteryEnd >= 0)
         fields.push_back({"batteryEnd", String(batteryEnd), FIELD_INT});
-    String json = fieldsToJson(fields);
-    pendingSummaryJson = json;
-    writeLine(json);
+    writeLine(fieldsToJson(fields));
 }
 
 // -- Buffered file writing ---------------------------------------------------
 // Pose snapshots accumulate in writeBuffer; flushed every HISTORY_FLUSH_INTERVAL_MS
 // or when the session ends (stopCollection / recovery). This reduces flash wear
-// from one write every 2s to one write every 30s during a cleaning session.
+// from one write every second to one write every 30s during a cleaning session.
 // Session header, summary, and recharge markers flush immediately since they
 // are rare one-shot writes where crash safety matters.
 
@@ -471,11 +522,13 @@ void CleaningHistory::writeLine(const String& line) {
         return;
     activeFile.println(line);
     activeFile.flush();
+    activeFileBytes = activeFile.size();
 }
 
 void CleaningHistory::bufferLine(const String& line) {
     if (!activeFile)
         return;
+    std::lock_guard<std::mutex> lock(sharedMutex);
     writeBuffer.push_back(line);
 }
 
@@ -495,8 +548,10 @@ void CleaningHistory::flushWriteBuffer() {
     }
     activeFile.write(reinterpret_cast<const uint8_t *>(batch.c_str()), batch.length());
     activeFile.flush();
-    writeBuffer.clear();
+    activeFileBytes = activeFile.size();
     lastFlushMs = millis();
+    std::lock_guard<std::mutex> lock(sharedMutex);
+    writeBuffer.clear();
 }
 
 // -- Snapshot collection (active mode) ---------------------------------------
@@ -527,7 +582,7 @@ bool CleaningHistory::replayLine(const String& line) {
     if (typeField && typeField->value == "session") {
         const Field *modeField = findField(fields, "mode");
         if (modeField && !modeField->value.isEmpty())
-            cleanMode = modeField->value;
+            setShared(cleanMode, modeField->value);
 
         const Field *timeField = findField(fields, "time");
         if (timeField) {
@@ -566,51 +621,70 @@ bool CleaningHistory::replayLine(const String& line) {
     return false;
 }
 
+// Raw .jsonl files: recordings that were interrupted, or finished but not compressed. With
+// stopAtFinished only those newer than the newest compressed session.
+//
+// The raw file is removed last when a session is compressed. If both exist, the power went in
+// between and the copy may be incomplete, so the copy goes.
+std::vector<String> CleaningHistory::rawSessionsNewestFirst(bool stopAtFinished) {
+    std::vector<String> raw;
+    std::vector<String> copies;
+    unsigned long newestFinished = 0;
+
+    File root = SPIFFS.open(HISTORY_DIR);
+    if (!root || !root.isDirectory())
+        return raw;
+    File entry = root.openNextFile();
+    while (entry) {
+        String path = String(entry.path());
+        if (path.endsWith(".jsonl"))
+            raw.push_back(path);
+        else if (path.endsWith(".jsonl.hs"))
+            copies.push_back(path);
+        entry = root.openNextFile();
+    }
+
+    for (const auto& copy: copies) {
+        if (SPIFFS.exists(copy.substring(0, copy.length() - 3))) {
+            LOG("HIST", "Removing incomplete copy: %s", copy.c_str());
+            SPIFFS.remove(copy);
+            forgetMeta(copy.substring(copy.lastIndexOf('/') + 1));
+        } else {
+            newestFinished = std::max(newestFinished, sessionNumber(copy));
+        }
+    }
+
+    // Sorted through an index: moving Strings around is what the note in finishCompression() is about
+    std::vector<size_t> order;
+    for (size_t i = 0; i < raw.size(); i++) {
+        if (!stopAtFinished || sessionNumber(raw[i]) > newestFinished)
+            order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(),
+              [&raw](size_t a, size_t b) { return sessionNumber(raw[a]) > sessionNumber(raw[b]); });
+    std::vector<String> sorted;
+    for (size_t i: order)
+        sorted.push_back(raw[i]);
+    return sorted;
+}
+
 bool CleaningHistory::recoverCollection(const String& uiState) {
     // Only attempt recovery once after boot — avoid scanning filesystem on every clean start
     if (recoveryAttempted)
         return false;
     recoveryAttempted = true;
 
-    File root = SPIFFS.open(HISTORY_DIR);
-    if (!root || !root.isDirectory())
-        return false;
-
-    // Collect all history filenames (both .jsonl and .jsonl.hs) and sort descending
-    // (newest first). Then walk from newest to oldest: collect orphan .jsonl files
-    // until we hit a compressed .jsonl.hs — that marks a completed session boundary,
-    // so everything older belongs to previous cleans and should not be touched.
-    // Also clean up any raw .jsonl that has a .jsonl.hs counterpart (stale leftover).
-    std::vector<String> allFiles;
-    File entry = root.openNextFile();
-    while (entry) {
-        String path = String(entry.path());
-        if (path.endsWith(".jsonl") || path.endsWith(".jsonl.hs"))
-            allFiles.push_back(path);
-        entry = root.openNextFile();
-    }
-
-    std::sort(allFiles.begin(), allFiles.end(), [](const String& a, const String& b) { return a > b; });
-
+    // Everything older than the last finished session belongs to previous cleans: stop there
     std::vector<String> orphans;
-    for (const auto& path: allFiles) {
-        if (path.endsWith(".jsonl.hs")) {
-            // Hit a compressed file — this is the boundary of a completed session.
-            // Stop collecting; everything older is from previous cleans.
-            break;
-        }
-        // Raw .jsonl — check if a compressed copy exists (stale leftover)
-        if (SPIFFS.exists(path + ".hs")) {
-            SPIFFS.remove(path);
-            LOG("HIST", "Removed stale raw file: %s (compressed copy exists)", path.c_str());
+    const time_t now = systemManager.now();
+    for (const auto& path: rawSessionsNewestFirst(true)) {
+        // A day old is not the run that is going on now. It is finalized after a later restart.
+        if (now >= CLOCK_SET_AFTER && static_cast<time_t>(sessionNumber(path)) + 86400 < now)
             continue;
-        }
-        // Check if it has a summary (completed but not yet compressed)
         String firstLine, lastLine;
         readFirstLastLines(path, false, firstLine, lastLine);
-        if (lastLine.indexOf("\"type\":\"summary\"") >= 0)
-            continue;
-        orphans.push_back(path);
+        if (!isFinished(lastLine))
+            orphans.push_back(path);
     }
 
     if (orphans.empty())
@@ -630,6 +704,7 @@ bool CleaningHistory::recoverCollection(const String& uiState) {
                 if (!src)
                     continue;
                 while (src.available()) {
+                    esp_task_wdt_reset();
                     String line = src.readStringUntil('\n');
                     line.trim();
                     if (line.isEmpty())
@@ -640,18 +715,18 @@ bool CleaningHistory::recoverCollection(const String& uiState) {
                     target.println(line);
                 }
                 src.close();
+                target.flush(); // On disk before the source goes
                 SPIFFS.remove(orphans[i]);
                 LOG("HIST", "Merged orphan %s into %s", orphans[i].c_str(), targetPath.c_str());
             }
-            target.flush();
             target.close();
         }
     }
 
     // Now replay the merged file to rebuild accumulators
     resetSession();
-    cleanMode = cleanModeFromState(uiState);
-    activeFilePath = targetPath;
+    setShared(cleanMode, cleanModeFromState(uiState));
+    setShared(activeFilePath, targetPath);
 
     File recoveryFile = SPIFFS.open(targetPath, FILE_READ);
     if (!recoveryFile)
@@ -663,6 +738,7 @@ bool CleaningHistory::recoverCollection(const String& uiState) {
         line.trim();
         if (line.isEmpty())
             continue;
+        esp_task_wdt_reset(); // A long session takes seconds to replay
         if (replayLine(line))
             hasSessionHeader = true;
     }
@@ -681,11 +757,12 @@ bool CleaningHistory::recoverCollection(const String& uiState) {
 
     activeFile = openInterruptedSession(activeFilePath);
     if (!activeFile) {
-        activeFilePath = "";
+        setShared(activeFilePath, "");
         resetSession();
         return false;
     }
 
+    activeFileBytes = activeFile.size();
     collecting = true;
     setInterval(HISTORY_INTERVAL_ACTIVE_MS);
     LOG("HIST", "Recovered session: %s (%u snapshots, %zu orphans merged)", activeFilePath.c_str(), snapshotCount,
@@ -704,38 +781,16 @@ void CleaningHistory::finalizeOrphanSessions() {
     // Called once at boot when the robot is idle. Finds orphan .jsonl files
     // (no summary line, no compressed counterpart) and finalizes them: replay
     // to compute summary stats, append summary line, then start compression.
-    File root = SPIFFS.open(HISTORY_DIR);
-    if (!root || !root.isDirectory())
-        return;
-
-    std::vector<String> allFiles;
-    File entry = root.openNextFile();
-    while (entry) {
-        String path = String(entry.path());
-        if (path.endsWith(".jsonl") || path.endsWith(".jsonl.hs"))
-            allFiles.push_back(path);
-        entry = root.openNextFile();
-    }
-
-    std::sort(allFiles.begin(), allFiles.end(), [](const String& a, const String& b) { return a > b; });
-
+    // Finished sessions that are still uncompressed get their turn here as well.
     std::vector<String> orphans;
-    for (const auto& path: allFiles) {
-        if (path.endsWith(".jsonl.hs"))
-            break; // Completed session boundary
-        if (SPIFFS.exists(path + ".hs")) {
-            SPIFFS.remove(path);
-            continue;
-        }
+    for (const auto& path: rawSessionsNewestFirst(false)) {
         String firstLine, lastLine;
         readFirstLastLines(path, false, firstLine, lastLine);
-        if (lastLine.indexOf("\"type\":\"summary\"") >= 0)
-            continue;
-        orphans.push_back(path);
+        if (!isFinished(lastLine))
+            orphans.push_back(path);
+        else if (!compressing)
+            startCompression(path);
     }
-
-    if (orphans.empty())
-        return;
 
     // Finalize each orphan: replay to rebuild stats, write summary, compress
     for (const auto& orphanPath: orphans) {
@@ -750,6 +805,7 @@ void CleaningHistory::finalizeOrphanSessions() {
             line.trim();
             if (line.isEmpty())
                 continue;
+            esp_task_wdt_reset(); // A long session takes seconds to replay
             replayLine(line);
         }
         f.close();
@@ -766,7 +822,7 @@ void CleaningHistory::finalizeOrphanSessions() {
         }
 
         // Open for append and write summary
-        activeFilePath = orphanPath;
+        setShared(activeFilePath, orphanPath);
         activeFile = openInterruptedSession(orphanPath);
         if (!activeFile)
             continue;
@@ -787,28 +843,12 @@ void CleaningHistory::finalizeOrphanSessions() {
         dataLogger.logGenericEvent("history_finalize", {{"path", orphanPath, FIELD_STRING},
                                                         {"snapshots", String(snapshotCount), FIELD_INT}});
 
-        // Queue compression (only one at a time — first orphan wins, rest will
-        // be picked up on next boot or left as uncompressed)
-        if (!compressing) {
-            compressSrcPath = orphanPath;
-            compressDstPath = orphanPath + ".hs";
-            compressSrc = SPIFFS.open(compressSrcPath, FILE_READ);
-            compressDst = SPIFFS.open(compressDstPath, FILE_WRITE);
-            if (compressSrc && compressDst) {
-                heatshrink_encoder_reset(&compressEncoder);
-                compressInputDone = false;
-                compressing = true;
-                setInterval(HISTORY_COMPRESS_INTERVAL_MS);
-            } else {
-                if (compressSrc)
-                    compressSrc.close();
-                if (compressDst)
-                    compressDst.close();
-            }
-        }
+        // Only one at a time: the others are compressed after the next restarts
+        if (!compressing)
+            startCompression(orphanPath);
     }
 
-    activeFilePath = "";
+    setShared(activeFilePath, "");
     activeFile = File();
 }
 
@@ -964,6 +1004,12 @@ void CleaningHistory::updateAccumulators(float x, float y, float theta) {
 }
 
 void CleaningHistory::writeSnapshot(float x, float y, float theta, float time, int brushRPM) {
+    // The position is cached for about as long as the recording interval, so every third one
+    // arrives twice. "ts" is the robot's uptime: the same value is the same position.
+    if (time == lastSnapshotTs)
+        return;
+    lastSnapshotTs = time;
+
     // Localization resets to origin right before session ends — drop if the
     // robot was far from origin (genuine return-to-base passes through gradually)
     if (hasPrevPose && fabsf(x) < 0.001f && fabsf(y) < 0.001f && fabsf(theta) < 0.1f) {
@@ -985,7 +1031,8 @@ void CleaningHistory::writeSnapshot(float x, float y, float theta, float time, i
     line += ",\"r\":" + String(rssi) + "}";
 
     updateAccumulators(x, y, theta);
-    bufferLine(line);
+    if (!storageFull)
+        bufferLine(line);
     snapshotCount++;
 
     if (snapshotCount % 10 == 0) {
@@ -995,29 +1042,34 @@ void CleaningHistory::writeSnapshot(float x, float y, float theta, float time, i
 
 // -- Storage enforcement (mirrors DataLogger::enforceLimits) -----------------
 
-void CleaningHistory::enforceLimits() {
-    // Count session files, sum directory size, and find the oldest in one pass
-    int fileCount = 0;
-    size_t histDirBytes = 0;
-    String oldest;
+// Counts the session files and finds the oldest one except inUse. Returns false if there is none.
+static bool scanSessions(const String& inUse, int& fileCount, size_t& histDirBytes, String& oldest) {
+    fileCount = 0;
+    histDirBytes = 0;
+    oldest = "";
     File root = SPIFFS.open(HISTORY_DIR);
     if (!root || !root.isDirectory())
-        return;
+        return false;
 
     File entry = root.openNextFile();
     while (entry) {
-        String name = String(entry.name());
+        String path = String(entry.path());
         histDirBytes += entry.size();
-        if (name.endsWith(".jsonl") || name.endsWith(".jsonl.hs")) {
+        if (path.endsWith(".jsonl") || path.endsWith(".jsonl.hs")) {
             fileCount++;
-            if (oldest.isEmpty() || name < oldest) {
-                oldest = name;
-            }
+            if (path != inUse && (oldest.isEmpty() || sessionNumber(path) < sessionNumber(oldest)))
+                oldest = path;
         }
         entry = root.openNextFile();
     }
+    return !oldest.isEmpty();
+}
 
-    if (oldest.isEmpty())
+void CleaningHistory::enforceLimits() {
+    int fileCount = 0;
+    size_t histDirBytes = 0;
+    String oldest;
+    if (!scanSessions("", fileCount, histDirBytes, oldest))
         return;
 
     // History budget: total filesystem cap minus non-history data, floored at minimum reserve
@@ -1028,12 +1080,37 @@ void CleaningHistory::enforceLimits() {
     size_t minReserved = (total * HISTORY_MIN_FS_PERCENT) / 100;
     size_t histBudget = available > minReserved ? available : minReserved;
 
-    if (histDirBytes > histBudget || fileCount > HISTORY_MAX_FILES) {
-        String fullPath = String(HISTORY_DIR) + "/" + oldest;
-        LOG("HIST", "Limit: deleting %s (files=%d, histBytes=%u/%u)", fullPath.c_str(), fileCount, histDirBytes,
+    // The last one stays whatever its size: a long run that could not be compressed is over budget
+    if (fileCount > 1 && (histDirBytes > histBudget || fileCount > HISTORY_MAX_FILES)) {
+        LOG("HIST", "Limit: deleting %s (files=%d, histBytes=%u/%u)", oldest.c_str(), fileCount, histDirBytes,
             histBudget);
-        SPIFFS.remove(fullPath);
-        metaCache.erase(oldest);
+        SPIFFS.remove(oldest);
+        forgetMeta(oldest.substring(oldest.lastIndexOf('/') + 1));
+    }
+}
+
+void CleaningHistory::makeRoom() {
+    size_t total = SPIFFS.totalBytes();
+    size_t used = SPIFFS.usedBytes();
+    size_t freeBytes = total > used ? total - used : 0;
+    // Recordings compress to about a third of their size
+    if (freeBytes >= activeFileBytes * 3 / 8 + HISTORY_SPARE_BYTES) {
+        storageFull = false;
+        return;
+    }
+
+    int fileCount = 0;
+    size_t histDirBytes = 0;
+    String oldest;
+    if (scanSessions(activeFilePath, fileCount, histDirBytes, oldest)) {
+        LOG("HIST", "Making room for the running session: deleting %s", oldest.c_str());
+        SPIFFS.remove(oldest);
+        forgetMeta(oldest.substring(oldest.lastIndexOf('/') + 1));
+    } else if (!storageFull) {
+        // Nothing left to delete: the map ends here, but the session can still be finished
+        storageFull = true;
+        LOG("HIST", "Storage full, no further positions recorded");
+        dataLogger.logGenericEvent("history_full", {{"bytes", String(activeFileBytes.load()), FIELD_INT}});
     }
 }
 
@@ -1131,8 +1208,21 @@ bool CleaningHistory::validMapFilename(const String& filename) {
            filename.indexOf("..") < 0 && filename.length() <= 64;
 }
 
+// <digits>.jsonl, the name a recording gets. It ends up in JSON and in paths as it is.
+bool CleaningHistory::validSessionName(const String& filename) {
+    int digits = filename.length() - 6; // ".jsonl"
+    if (!filename.endsWith(".jsonl") || digits < 1 || digits > 10)
+        return false;
+    for (int i = 0; i < digits; i++) {
+        if (!isdigit(filename[i]))
+            return false;
+    }
+    return true;
+}
+
 std::vector<HistorySessionInfo> CleaningHistory::listFiles(const String& dir, bool includeActive) {
     std::vector<HistorySessionInfo> result;
+    const LiveFiles live = liveFiles();
 
     File root = SPIFFS.open(dir);
     if (!root || !root.isDirectory())
@@ -1149,7 +1239,7 @@ std::vector<HistorySessionInfo> CleaningHistory::listFiles(const String& dir, bo
         if (name.endsWith(".jsonl") || name.endsWith(".jsonl.hs")) {
             // During compression both raw .jsonl and partial .jsonl.hs exist —
             // skip both until compression finishes and the raw source is deleted
-            if (compressing && (fullPath == compressSrcPath || fullPath == compressDstPath)) {
+            if (fullPath == live.compressSrc || fullPath == live.compressDst) {
                 entry = root.openNextFile();
                 continue;
             }
@@ -1157,7 +1247,7 @@ std::vector<HistorySessionInfo> CleaningHistory::listFiles(const String& dir, bo
             // Skip the actively collecting file during disk enumeration.
             // We will manually append it at the end to avoid thread-safety /
             // concurrent modification issues with filesystem iterators.
-            if (includeActive && collecting && fullPath == activeFilePath) {
+            if (includeActive && fullPath == live.active) {
                 entry = root.openNextFile();
                 continue;
             }
@@ -1168,11 +1258,17 @@ std::vector<HistorySessionInfo> CleaningHistory::listFiles(const String& dir, bo
             info.compressed = name.endsWith(".hs");
 
             // Use cached metadata if available (avoids decompressing .hs files)
-            auto cached = metaCache.find(name);
-            if (cached != metaCache.end()) {
-                info.session = cached->second.session;
-                info.summary = cached->second.summary;
-            } else {
+            bool isCached = false;
+            {
+                std::lock_guard<std::mutex> lock(sharedMutex);
+                auto cached = metaCache.find(name);
+                if (cached != metaCache.end()) {
+                    isCached = true;
+                    info.session = cached->second.session;
+                    info.summary = cached->second.summary;
+                }
+            }
+            if (!isCached) {
                 String firstLine, lastLine;
                 readFirstLastLines(fullPath, info.compressed, firstLine, lastLine);
                 if (isValidMetaLine(firstLine, "\"type\":\"session\"")) {
@@ -1182,11 +1278,12 @@ std::vector<HistorySessionInfo> CleaningHistory::listFiles(const String& dir, bo
                     info.summary = lastLine;
                 }
                 // Cache for subsequent requests. Member-wise and by copy: see the
-                // note at the compression site. `info.summary` is left unset
+                // note in finishCompression(). `info.summary` is left unset
                 // whenever the last line is not a valid summary -- precisely what
                 // an interrupted session leaves behind, and this bridge has been
                 // interrupting them -- and move-assigning that over a cached
                 // entry reads address zero.
+                std::lock_guard<std::mutex> lock(sharedMutex);
                 CachedMeta& metaEntry = metaCache[name];
                 metaEntry.session = info.session;
                 metaEntry.summary = info.summary;
@@ -1198,19 +1295,19 @@ std::vector<HistorySessionInfo> CleaningHistory::listFiles(const String& dir, bo
     }
 
     // Always append the active session from memory to ensure exactly one entry
-    if (includeActive && collecting && !activeFilePath.isEmpty()) {
-        String name = activeFilePath;
+    if (includeActive && !live.active.isEmpty()) {
+        String name = live.active;
         int lastSlash = name.lastIndexOf('/');
         if (lastSlash >= 0)
             name = name.substring(lastSlash + 1);
 
         HistorySessionInfo info;
         info.name = name;
-        info.size = activeFile ? activeFile.size() : 0;
+        info.size = activeFileBytes;
         info.compressed = false;
         info.recording = true;
 
-        String sessionJson = "{\"type\":\"session\",\"mode\":\"" + cleanMode + "\"";
+        String sessionJson = "{\"type\":\"session\",\"mode\":\"" + live.mode + "\"";
         if (sessionStartTime > 0)
             sessionJson += ",\"time\":" + String(static_cast<long>(sessionStartTime));
         if (batteryStart >= 0)
@@ -1240,7 +1337,8 @@ std::shared_ptr<LogReader> CleaningHistory::readFile(const String& dir, const St
     String path = dir + "/" + filename;
 
     // Refuse to serve files involved in compression (partial .hs is corrupt)
-    if (compressing && (path == compressSrcPath || path == compressDstPath))
+    const LiveFiles live = liveFiles();
+    if (path == live.compressSrc || path == live.compressDst)
         return nullptr;
 
     if (!SPIFFS.exists(path))
@@ -1254,8 +1352,9 @@ std::shared_ptr<LogReader> CleaningHistory::readFile(const String& dir, const St
         return std::make_shared<CompressedLogReader>(std::move(f));
     }
 
-    if (collecting && path == activeFilePath && !writeBuffer.empty()) {
+    if (path == live.active) {
         String tail;
+        std::lock_guard<std::mutex> lock(sharedMutex);
         size_t total = 0;
         for (const auto& line: writeBuffer) {
             total += line.length() + 1;
@@ -1284,9 +1383,10 @@ bool CleaningHistory::deleteFile(const String& dir, const String& filename) {
         return false;
 
     String path = dir + "/" + filename;
-    if (!SPIFFS.exists(path))
+    const LiveFiles live = liveFiles();
+    if (path == live.active || path == live.compressSrc || path == live.compressDst || !SPIFFS.exists(path))
         return false;
-    metaCache.erase(filename);
+    forgetMeta(filename);
     return SPIFFS.remove(path);
 }
 
@@ -1297,7 +1397,8 @@ bool CleaningHistory::saveMapFromSession(const String& filename) {
     String srcPath = String(HISTORY_DIR) + "/" + filename;
     String dstPath = String(MAPS_DIR) + "/" + filename;
 
-    if (compressing && (srcPath == compressSrcPath || srcPath == compressDstPath))
+    const LiveFiles live = liveFiles();
+    if (srcPath == live.compressSrc || srcPath == live.compressDst)
         return false;
     if (!SPIFFS.exists(srcPath) || SPIFFS.exists(dstPath))
         return false;
@@ -1342,14 +1443,18 @@ void CleaningHistory::deleteAllSessions() {
 
     std::vector<String> paths;
     File entry = root.openNextFile();
+    const LiveFiles live = liveFiles();
     while (entry) {
-        paths.push_back(String(entry.path()));
+        String path = String(entry.path());
+        if (path != live.active && path != live.compressSrc && path != live.compressDst)
+            paths.push_back(path);
         entry = root.openNextFile();
     }
 
     for (const auto& p: paths) {
         SPIFFS.remove(p);
     }
+    std::lock_guard<std::mutex> lock(sharedMutex);
     metaCache.clear();
     LOG("HIST", "Deleted %u session files", paths.size());
 }
@@ -1372,8 +1477,7 @@ bool CleaningHistory::beginImport(const String& filename) {
         return false;
     }
 
-    // Validate filename pattern: <digits>.jsonl
-    if (!filename.endsWith(".jsonl")) {
+    if (!validSessionName(filename)) {
         importError = "Invalid filename";
         return false;
     }
@@ -1402,6 +1506,20 @@ bool CleaningHistory::beginImport(const String& filename) {
     return true;
 }
 
+bool CleaningHistory::failImport(const char *reason) {
+    importError = reason;
+    importFile.close();
+    SPIFFS.remove(importFilePath);
+    importing = false;
+    LOG("HIST", "Import failed: %s", reason);
+    return false;
+}
+
+void CleaningHistory::abortImport() {
+    if (importing)
+        failImport("Upload interrupted");
+}
+
 bool CleaningHistory::writeImportChunk(const uint8_t *data, size_t len) {
     if (!importing || !importFile) {
         importError = "No import in progress";
@@ -1410,11 +1528,7 @@ bool CleaningHistory::writeImportChunk(const uint8_t *data, size_t len) {
 
     importBytesReceived += len;
     if (importBytesReceived > HISTORY_IMPORT_MAX_BYTES) {
-        importError = "File too large";
-        importFile.close();
-        SPIFFS.remove(importFilePath);
-        importing = false;
-        return false;
+        return failImport("File too large");
     }
 
     static const size_t OUT_BUF_SIZE = 512;
@@ -1425,11 +1539,7 @@ bool CleaningHistory::writeImportChunk(const uint8_t *data, size_t len) {
         size_t sunk = 0;
         HSE_sink_res sres = heatshrink_encoder_sink(&importEncoder, data + offset, len - offset, &sunk);
         if (sres < 0) {
-            importError = "Compression error";
-            importFile.close();
-            SPIFFS.remove(importFilePath);
-            importing = false;
-            return false;
+            return failImport("Compression error");
         }
         offset += sunk;
 
@@ -1439,15 +1549,10 @@ bool CleaningHistory::writeImportChunk(const uint8_t *data, size_t len) {
         do {
             pres = heatshrink_encoder_poll(&importEncoder, outBuf, OUT_BUF_SIZE, &outSz);
             if (pres < 0) {
-                importError = "Compression error";
-                importFile.close();
-                SPIFFS.remove(importFilePath);
-                importing = false;
-                return false;
+                return failImport("Compression error");
             }
-            if (outSz > 0) {
-                importFile.write(outBuf, outSz);
-            }
+            if (outSz > 0 && importFile.write(outBuf, outSz) != outSz)
+                return failImport("Storage full");
         } while (pres == HSER_POLL_MORE);
     }
     return true;
@@ -1467,11 +1572,7 @@ bool CleaningHistory::endImport() {
     while (!done) {
         HSE_finish_res fres = heatshrink_encoder_finish(&importEncoder);
         if (fres < 0) {
-            importError = "Compression finish error";
-            importFile.close();
-            SPIFFS.remove(importFilePath);
-            importing = false;
-            return false;
+            return failImport("Compression finish error");
         }
         done = (fres == HSER_FINISH_DONE);
 
@@ -1480,15 +1581,10 @@ bool CleaningHistory::endImport() {
         do {
             pres = heatshrink_encoder_poll(&importEncoder, outBuf, OUT_BUF_SIZE, &outSz);
             if (pres < 0) {
-                importError = "Compression finish error";
-                importFile.close();
-                SPIFFS.remove(importFilePath);
-                importing = false;
-                return false;
+                return failImport("Compression finish error");
             }
-            if (outSz > 0) {
-                importFile.write(outBuf, outSz);
-            }
+            if (outSz > 0 && importFile.write(outBuf, outSz) != outSz)
+                return failImport("Storage full");
         } while (pres == HSER_POLL_MORE);
     }
 

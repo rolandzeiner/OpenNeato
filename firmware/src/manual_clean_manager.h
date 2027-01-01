@@ -2,6 +2,7 @@
 #define MANUAL_CLEAN_MANAGER_H
 
 #include <Arduino.h>
+#include <atomic>
 #include <functional>
 #include "config.h"
 #include "json_fields.h"
@@ -23,8 +24,10 @@
 //   - Stall detection: polls wheel load while moving; if load exceeds
 //     MANUAL_STALL_LOAD_PCT for MANUAL_STALL_COUNT consecutive polls, stops
 //     wheels and sets stall flags blocking further movement in that direction
-//   - Client watchdog stops wheels if no API activity within timeout
-//     (uses WebServer::lastApiActivity — any request keeps it alive)
+//   - Client watchdog stops the wheels if no move command arrives within
+//     MANUAL_CLIENT_TIMEOUT_MS. Only move() counts: other tabs and Home Assistant
+//     poll the API all the time and say nothing about the person driving.
+//   - A stop the serial queue had no room for is sent again until it is accepted
 //
 // Note: LIDAR is NOT used for movement blocking. The turret sits near the back
 // of the D-shape, making distance-to-body-edge calculations unreliable. Bumpers
@@ -88,7 +91,9 @@ private:
     // Polling tickers (independent sub-timers inside tick())
     Ticker safetyTicker; // MANUAL_SAFETY_POLL_MS
     Ticker stallTicker; // MANUAL_STALL_POLL_MS
-    bool watchdogStopped = false; // True if watchdog already sent stop
+    Ticker stopTicker; // Between two tries of a rejected stop
+    std::atomic<unsigned long> lastMoveMs{0}; // millis() of the last move command (set by the web server task)
+    std::atomic<bool> stopPending{false}; // A stop was rejected by the serial queue and has to be repeated
 
     // Runtime motor/safety settings (defaults from config.h, updated by SettingsManager)
     int stallLoadPct = MANUAL_STALL_LOAD_PCT;
@@ -97,7 +102,7 @@ private:
     int sideBrushMw = MANUAL_SIDE_BRUSH_POWER_MW;
 
     // Stall detection — tracks wheel load while moving
-    bool wheelsMoving = false; // True between move() and stop/stall/disable
+    std::atomic<bool> wheelsMoving{false}; // True between move() and stop/stall/disable
     int lastCmdLeftMM = 0; // Last commanded left wheel distance
     int lastCmdRightMM = 0; // Last commanded right wheel distance
     int stallCount = 0; // Consecutive polls with overloaded wheels

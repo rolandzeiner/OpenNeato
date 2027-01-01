@@ -2,8 +2,10 @@
 #define CLEANING_HISTORY_H
 
 #include <Arduino.h>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include "config.h"
 #include "data_logger.h"
@@ -83,6 +85,8 @@ public:
     bool writeImportChunk(const uint8_t *data, size_t len);
     // Finalize the encoder, flush remaining bytes, close file. Returns true on success.
     bool endImport();
+    // Drop a half-finished import whose client went away.
+    void abortImport();
     bool isImporting() const { return importing; }
     const String& getImportError() const { return importError; }
 
@@ -97,9 +101,23 @@ private:
     LastCleanStats lastCleanStats;
     uint32_t sessionCounter = 0; // Source of truth for lastCleanStats.sessionId
 
+    // The web server task lists and reads sessions while the loop task records and compresses.
+    // sharedMutex guards what both touch: activeFilePath, cleanMode, compressSrcPath,
+    // compressDstPath, writeBuffer and metaCache. Never held during filesystem access.
+    mutable std::mutex sharedMutex;
+    void setShared(String& target, const String& value);
+    struct LiveFiles {
+        String active; // Empty when not recording
+        String mode;
+        String compressSrc; // Both empty when not compressing
+        String compressDst;
+    };
+    LiveFiles liveFiles() const;
+    void forgetMeta(const String& name);
+
     // -- State tracking ------------------------------------------------------
     String prevUiState;
-    bool collecting = false;
+    std::atomic<bool> collecting{false};
     bool recharging = false;
     bool fetchPending = false;
     bool recoveryAttempted = false; // Only try orphan recovery once after boot
@@ -108,16 +126,21 @@ private:
     // Active session file (open during collection, closed at end)
     File activeFile;
     String activeFilePath; // e.g. "/history/1771683615.jsonl"
+    std::atomic<size_t> activeFileBytes{0};
+    bool storageFull = false; // No room left for more positions, see makeRoom()
+    Ticker makeRoomTicker;
 
     // -- Session metadata ----------------------------------------------------
     String cleanMode;
     time_t sessionStartTime = 0;
+    unsigned long sessionStartMs = 0; // millis() at the start, for runs that began before the clock was set
     int batteryStart = -1;
     // Robot uptime ("ts" in snapshots) of the first snapshot and the highest
     // uptime seen. Used to estimate when an orphan session ended: finalizing
     // happens at boot, so now() can be hours or days after the robot stopped.
     float firstSnapshotTs = -1.0f;
     float maxSnapshotTs = -1.0f;
+    float lastSnapshotTs = -1.0f; // "ts" of the last pose received while recording
     int batteryLastValid = -1; // Last non-zero reading taken while on battery power
     unsigned long batterySampleAt = 0;
 
@@ -141,7 +164,8 @@ private:
     std::set<uint32_t> visitedCells;
 
     // -- End-of-session compression (incremental, non-blocking) ---------------
-    bool compressing = false;
+    std::atomic<bool> compressing{false};
+    bool compressFailed = false;
     File compressSrc;
     File compressDst;
     heatshrink_encoder compressEncoder;
@@ -149,7 +173,9 @@ private:
     String compressSrcPath;
     String compressDstPath;
 
-    bool compressStep(); // Returns true when done
+    void startCompression(const String& srcPath);
+    bool compressStep(); // Returns true when done; compressFailed tells how it went
+    void finishCompression();
 
     // -- Collection lifecycle ------------------------------------------------
     void checkState();
@@ -163,6 +189,7 @@ private:
     unsigned long lastFlushMs = 0;
     void writeSessionHeader();
     void writeSessionSummary(int batteryEnd, time_t endTime = 0);
+    long sessionDuration(time_t endTime) const;
     void sampleBattery();
     void writeSnapshot(float x, float y, float theta, float time, int brushRPM);
     void updateAccumulators(float x, float y, float theta);
@@ -171,8 +198,12 @@ private:
     bool recoverCollection(const String& uiState);
     void finalizeOrphanSessions();
 
+    std::vector<String> rawSessionsNewestFirst(bool stopAtFinished);
+
     // Storage enforcement — delete oldest sessions when budget exceeded
     void enforceLimits();
+    // While recording: keep room for the compressed copy of the running session
+    void makeRoom();
 
     // -- Import state (separate from recording compression) -------------------
     bool importing = false;
@@ -181,6 +212,7 @@ private:
     String importFilePath; // e.g. "/history/1771683615.jsonl.hs"
     String importError;
     size_t importBytesReceived = 0;
+    bool failImport(const char *reason); // Removes the partial file; always returns false
 
     // Read first and last lines from a session file (decompresses .hs files)
     static void readFirstLastLines(const String& path, bool compressed, String& firstLine, String& lastLine);
@@ -188,6 +220,7 @@ private:
     std::shared_ptr<LogReader> readFile(const String& dir, const String& filename);
     bool deleteFile(const String& dir, const String& filename);
     static bool validMapFilename(const String& filename);
+    static bool validSessionName(const String& filename);
 
     // -- Metadata cache (avoids repeated decompression for listSessions) ------
     // Keyed by filename (e.g. "1771683615.jsonl.hs"). Populated on first list
@@ -199,10 +232,6 @@ private:
     };
     std::map<String, CachedMeta> metaCache;
 
-    // Session/summary JSON captured during stopCollection for cache insertion
-    // after compression completes (avoids re-decompressing the just-written file).
-    String pendingSessionJson;
-    String pendingSummaryJson;
 
     static bool isCleaningState(const String& uiState);
     static bool isPausedState(const String& uiState);
