@@ -68,6 +68,7 @@ pio run -e c3-debug -t upload -t monitor   # Upload + serial monitor
 pio run -e c3-release                      # Release build (no serial logging)
 ./scripts/check_format.py                  # clang-format check (--fix to auto-fix)
 pio check -e c3-debug                      # Static analysis (clang-tidy)
+tests/firmware/run.sh                      # Host tests: cleaning history vs. power cuts, full storage
 ```
 
 Verify firmware changes: `pio run -e c3-debug` + `./scripts/check_format.py` +

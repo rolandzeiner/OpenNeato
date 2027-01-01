@@ -53,6 +53,7 @@ pio run -e c3-release                      # Release build (no serial logging)
 python scripts/check_format.py             # clang-format check
 python scripts/check_format.py --fix       # Auto-fix formatting
 pio check -e c3-debug                      # Static analysis (clang-tidy)
+tests/firmware/run.sh                      # Host tests: cleaning history vs. power cuts, full storage
 ```
 
 Board environments: `c3-*`, `c6-*`, `s3-*`, `esp32-*` (each with `-debug`, `-ota`, `-release`).
@@ -75,6 +76,7 @@ golangci-lint run ./...          # Lint
 
 GitHub Actions (`ci.yml`) runs on push to main and PRs:
 - Firmware: builds + format check + clang-tidy for `c3-debug`, `s3-debug`, `esp32-debug`
+- Firmware tests: `tests/firmware/run.sh`
 - Frontend: `npm run check` + `npm run build`
 - Flash tool: golangci-lint + `go build`
 

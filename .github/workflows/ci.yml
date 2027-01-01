@@ -109,6 +109,15 @@ jobs:
       - name: Static analysis (clang-tidy)
         run: pio check -e ${{ matrix.env }} --fail-on-defect=low
 
+  firmware-tests:
+    name: Firmware Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cleaning history against power cuts and full storage
+        run: tests/firmware/run.sh
+
   frontend:
     name: Frontend
     runs-on: ubuntu-latest
