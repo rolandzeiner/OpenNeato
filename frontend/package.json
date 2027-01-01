@@ -26,11 +26,15 @@
     "@preact/preset-vite": "2.10.6",
     "jscpd": "5.0.14",
     "openapi-typescript": "7.13.0",
-    "oxfmt": "0.63.0",
+    "oxfmt": "0.85.0",
     "oxlint": "1.78.0",
     "typescript": "6.0.3",
-    "vite": "8.2.1",
-    "wrangler": "4.120.1",
+    "vite": "8.2.6",
+    "wrangler": "4.177.0",
     "yaml": "2.9.0"
+  },
+  "overrides": {
+    "node-html-parser": "9.1.0",
+    "ws": "8.23.4"
   }
 }
